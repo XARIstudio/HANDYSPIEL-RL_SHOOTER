@@ -47,6 +47,11 @@ export function toCrop(people: MockPerson[], crop: Crop): RawBox[] {
   return out
 }
 
+/** Steht genau im Fadenkreuz (?mock=still) */
+export function still(): MockPerson[] {
+  return [{ x: -0.045, y: -0.11, w: 0.09, h: 0.27 }]
+}
+
 /** Eine Person in etwa 5 m, die langsam hin und her geht */
 function wander(time: number): MockPerson[] {
   return [{ x: Math.sin(time / 2600) * 0.12 - 0.045, y: -0.11, w: 0.09, h: 0.27 }]

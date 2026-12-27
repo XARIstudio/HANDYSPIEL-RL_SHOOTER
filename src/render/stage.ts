@@ -66,6 +66,7 @@ export class Stage {
   private light = 1
   private lightGoal = 1
   private fireOn = false
+  private hidden = false
   private emberClock = 0
   private tmp = new THREE.Vector3()
 
@@ -201,6 +202,10 @@ export class Stage {
     this.flight = { from: this.orb.group.position.clone(), depth: Math.max(3, distance), t: 0, duration: seconds, charge }
   }
 
+  cancelFireball(): void {
+    this.flight = null
+  }
+
   explode(distance: number, hit: boolean): void {
     this.flight = null
     this.flyOrb.group.visible = false
@@ -234,13 +239,14 @@ export class Stage {
     }
   }
 
-  update(dt: number, s: { reload: number; empty: boolean; scoped: boolean }): void {
+  update(dt: number, s: { reload: number; empty: boolean; hidden: boolean }): void {
     this.light += (this.lightGoal - this.light) * Math.min(1, dt * 2)
     this.scene.environmentIntensity = this.light * 0.85
     this.sun.intensity = this.light * 2
     this.muzzleLight.intensity *= Math.exp(-dt * 34)
 
-    this.view.group.visible = !s.scoped
+    this.view.group.visible = !s.hidden
+    this.hidden = s.hidden
     this.view.update(dt, s.reload, s.empty)
     this.updateOrbs(dt)
     this.glow.update(dt)
@@ -275,7 +281,7 @@ export class Stage {
 
   private updateOrbs(dt: number): void {
     const o = this.orb.group
-    const goal = this.fireOn && this.orbHeat > 0.02 ? (0.02 + this.orbLevel * 0.017) * Math.min(1, this.orbHeat * 1.4) : 0
+    const goal = this.fireOn && !this.hidden && this.orbHeat > 0.02 ? (0.02 + this.orbLevel * 0.017) * Math.min(1, this.orbHeat * 1.4) : 0
     const size = o.scale.x + (goal - o.scale.x) * Math.min(1, dt * 14)
     o.scale.setScalar(Math.max(0.0001, size))
     o.visible = size > 0.002

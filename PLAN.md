@@ -4,7 +4,7 @@ Lasertag mit dem Handy. Die Kamera zeigt die echte Umgebung, darüber liegt eine
 realistische Waffe. Wer den Freund im Fadenkreuz hat und abdrückt, trifft ihn,
 und auf dessen Handy kommt der Treffer an.
 
-Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** Nächster Schritt: Etappe 2, sobald das Okay da ist.
+Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **Etappe 2 ist gebaut und wartet auf den Test mit zwei echten Handys.** Etappe 3 erst danach.
 
 ## Entschieden (27.12.2026)
 
@@ -18,6 +18,7 @@ Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** Nä
 | Verbindung | Über einen Online-Dienst mit Raumcode, auch mit mobilen Daten |
 | Sieg | Meiste Abschüsse auf Zeit, mit Wiedereinstieg |
 | Waffen | Pistole, Sturmgewehr, Schrotflinte, Scharfschützengewehr, Feuerball. Je Typ ein Modell |
+| Reihenfolge | Erst alle Etappen der Reihe nach, dass es funktioniert. Danach Stück für Stück alles top ausarbeiten: Grafik mit Blender, Rückstoß, Sounds, Effekte |
 | Später | 3 bis 6 Spieler, alle gegen alle oder 2 Teams, dann Modi wie Capture the Flag |
 
 Das Beispielvideo (Instagram-Reel) konnte beim Planen nicht geöffnet werden.
@@ -87,10 +88,12 @@ src/
 
 ### Netzwerk
 
-- Der Schütze meldet `hit {id, weapon, zone, damage}`. Der Getroffene zieht sich das Leben ab und meldet `state` oder `death {killer}` zurück. Doppelte `id` ignorieren.
+- Der Schütze meldet `hit`. Der Getroffene zieht sich das Leben ab und meldet `beat` (Lebenszeichen mit Leben und Zählern) und `death` zurück. Alle Nachrichten stehen in `src/net/messages.ts`, dort wird auch geprüft, was hereinkommt. Ändert sich das Format, `PROTOCOL` hochzählen. Doppelte `id` ignorieren.
 - Der Host führt Uhr und Punktestand und schickt beides jede Sekunde.
 - Verbindung weg: 15 Sekunden Wiederverbinden versuchen, Runde pausiert.
 - Von Anfang an mit Spieler-IDs und Liste arbeiten, nicht mit „ich/der andere“. Später verteilt der Host an alle.
+- Gäste sprechen nur mit dem Host. Geht der Host, ist der Raum zu. Lädt der Gast neu, kommt er mit seinem Stand zurück.
+- Zum Verbinden sehen der PeerJS-Dienst und der STUN-Server von Google (Standard bei PeerJS) die IP-Adressen der Handys, sonst nichts.
 - Im Kanal laufen nur Spieldaten. **Kamerabilder verlassen das Handy nie.**
 
 ### Bekannte Stolperfallen
@@ -100,7 +103,7 @@ src/
 - iPhone-Safari kann nicht vibrieren: Treffer immer auch mit Bild und Ton zeigen.
 - Kamera-Zoom per Browser ist unzuverlässig, deshalb digital zoomen (Ausschnitt vergrößern).
 - Das kostenlose PeerJS-Relay für schwierige Mobilfunknetze ist ohne Garantie. Im echten Netz testen, sonst Alternative vorschlagen und nachfragen.
-- Das Modell lädt `scripts/fetch-assets.mjs` bei jedem Build und prüft die Prüfsumme. Es liegt nicht im Repo. Ohne Kamera testen: `?mock=1`. Erkennung erzwingen: `?ki=cpu` oder `?ki=gpu`.
+- Das Modell lädt `scripts/fetch-assets.mjs` bei jedem Build und prüft die Prüfsumme. Es liegt nicht im Repo. Ohne echte Personen testen: `?mock=1` (läuft herum) oder `?mock=still`. Erkennung erzwingen: `?ki=cpu` oder `?ki=gpu`.
 - Der Worker für die Erkennung läuft nur im fertigen Build (`npm run build && npm run preview`), mit `npm run dev` ohne Worker.
 - iPhone: Vollbild geht nur über „Zum Home-Bildschirm“. Die Ausrichtungssperre muss aus sein.
 - Erkennung und WASM sind mehrere MB groß: Ladebalken zeigen und cachen.
@@ -140,16 +143,19 @@ Die Testanzeige hat dafür Messknöpfe für 2, 5 und 10 m und „Teilen“.
 - [x] Zweite Messung (iPhone, Chrome): 100 % Treffer bei 2, 5 und 10 m, 46 Bilder/s, 12 Erkennungen/s. **Ziel erreicht.** Entfernung danach um 14 % korrigiert.
 
 ### Etappe 2: 1 gegen 1
-- [ ] Raumcode, QR-Code, Link teilen, Lobby, Bereit, Countdown
-- [ ] Treffer, Leben, Ausscheiden, Wiedereinstieg, Uhr, Punktestand, Ergebnis, Revanche
-- [ ] Wiederverbinden
-- [ ] Automatischer Test mit zwei Browserfenstern und Mock-Detector
+- [x] Raumcode, QR-Code, Link teilen, Lobby, Bereit, Countdown
+- [x] Treffer, Leben, Ausscheiden, Wiedereinstieg, Uhr, Punktestand, Ergebnis, Revanche
+- [x] Wiederverbinden
+- [x] Automatischer Test mit zwei Browserfenstern und Mock-Detector: `npm run e2e`, mit `E2E_ECHT=1` über den echten Dienst (braucht ein installiertes Playwright)
+- [ ] 5-Minuten-Runde mit zwei Handys im WLAN
+- [ ] 5-Minuten-Runde mit zwei Handys, beide mit mobilen Daten
 
 **Fertig, wenn:** Zwei echte Handys eine 5-Minuten-Runde ohne Abbruch spielen, einmal
 im WLAN und einmal beide mit mobilen Daten.
 
 ### Etappe 3: Richtig geil machen
 - [ ] Extrem realistische Waffen in Blender bauen, als GLB einbinden
+- [ ] Rückstoß und Sounds deutlich realistischer
 - [ ] Bessere Animationen, Blut-freie Treffereffekte auf der Person
 - [ ] Feuerball mit Glut, Rauch, Explosion und Lichtschein
 - [ ] Balancing nach echten Runden, Ansagen („Doppelabschuss“), Installieren als App

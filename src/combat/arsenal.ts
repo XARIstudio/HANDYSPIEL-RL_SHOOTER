@@ -132,6 +132,16 @@ export class Arsenal {
     this.zoomed = false
   }
 
+  /** Volle Magazine, zum Beispiel beim Wiedereinstieg */
+  refill(): void {
+    this.pause()
+    this.bloom = 0
+    for (const [id, s] of this.slots) {
+      s.ammo = WEAPONS[id].magazine ?? 0
+      s.readyAt = 0
+    }
+  }
+
   tick(now: number): void {
     const dt = Math.max(0, now - this.lastTick)
     this.lastTick = now

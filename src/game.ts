@@ -2,13 +2,13 @@ import { buzz, type Sound } from './audio'
 import type { Camera } from './camera'
 import { Arsenal } from './combat/arsenal'
 import { degToUnits, estimateDistance, type PersonBox } from './combat/geometry'
-import { Health } from './combat/health'
 import { personAt, resolveFireball, resolveShot, type HitResult, type Zone } from './combat/hit'
 import { WEAPONS, WEAPON_ORDER, type WeaponId } from './combat/weapons'
 import { CropPlanner } from './detect/crop'
 import { Tracker } from './detect/tracker'
 import type { Crop, Detector } from './detect/types'
 import type { Stage } from './render/stage'
+import type { Rules } from './rules'
 import { DebugView, Rate } from './ui/debug'
 import { Hud } from './ui/hud'
 
@@ -16,20 +16,15 @@ import { Hud } from './ui/hud'
 const DETECT_INTERVAL_MS = 1000 / 16
 /** Ohne Worker hält jede Erkennung das Bild an, dann nur so oft wie nötig */
 const DETECT_BLOCKING_MS = 1000 / 11
-const DOWN_MS = 1500
 
-/** Solo-Spiel: verbindet Kamera, Erkennung, Kampflogik und Anzeige. */
+/** Verbindet Kamera, Erkennung, Kampflogik und Anzeige. Die Regeln (Solo oder Duell) kommen von außen. */
 export class Game {
   readonly hud: Hud
   readonly debug = new DebugView()
   private arsenal = new Arsenal()
   private tracker = new Tracker()
   private planner = new CropPlanner()
-  private enemy = new Health()
-  private downUntil = 0
-  private kills = 0
-  private shots = 0
-  private hits = 0
+  private wasArmed = true
   private fireball: { at: number; charge: number } | null = null
   private raf = 0
   private last = 0
@@ -51,11 +46,14 @@ export class Game {
     private stage: Stage,
     private detector: Detector,
     private sound: Sound,
+    public rules: Rules,
     onPause: () => void,
   ) {
     this.luma.width = this.luma.height = 8
     this.hud = new Hud({
-      press: () => this.arsenal.press(performance.now()),
+      press: () => {
+        if (this.rules.armed) this.arsenal.press(performance.now())
+      },
       release: () => this.arsenal.release(performance.now()),
       reload: () => this.arsenal.reload(performance.now()),
       zoom: () => this.arsenal.toggleZoom(),
@@ -85,9 +83,10 @@ export class Game {
     this.tracker.clear()
   }
 
-  resetScore(): void {
-    this.kills = this.shots = this.hits = 0
-    this.enemy.reset()
+  /** Neue Runde oder Wiedereinstieg */
+  refill(): void {
+    this.fireball = null
+    this.arsenal.refill()
   }
 
   setDebug(on: boolean): void {
@@ -111,17 +110,26 @@ export class Game {
     this.look(now)
     const people = this.tracker.people(now)
 
+    const armed = this.rules.armed
+    if (!armed && this.wasArmed) {
+      // Ausgeschieden oder Runde steht: alles sofort beenden
+      this.arsenal.pause()
+      this.fireball = null
+      this.stage.cancelFireball()
+      this.sound.fireLevel(0)
+    }
+    this.wasArmed = armed
     this.arsenal.tick(now)
     this.handleEvents(now, people)
     this.updateFireball(now, people)
-    this.updateEnemy(now, people, dt)
+    this.updateTarget(now, people, dt)
 
     const aimed = personAt(people, { x: 0, y: 0 })
     const a = this.arsenal
     const reload = a.reloading ? Math.max(0.001, a.reloadProgress(now)) : 0
     this.stage.charge(a.chargeLevel(now), 1 - a.cooldown('fireball', now))
     if (a.charging) this.sound.fireLevel(0.25 + a.chargeLevel(now) * 0.6)
-    this.stage.update(dt, { reload, empty: a.spec.magazine !== null && a.ammo() === 0, scoped: a.zoomed })
+    this.stage.update(dt, { reload, empty: a.spec.magazine !== null && a.ammo() === 0, hidden: a.zoomed || !armed })
 
     this.hud.update({
       weapon: a.current,
@@ -134,11 +142,9 @@ export class Game {
       aim: aimed?.zone ?? null,
       distance: aimed ? estimateDistance(aimed.box) : null,
       scoped: a.zoomed,
-      hp: this.enemy.hp,
-      down: this.downUntil > 0,
-      kills: this.kills,
-      shots: this.shots,
-      hits: this.hits,
+      target: this.rules.target,
+      armed,
+      status: this.rules.status(now),
     })
 
     const fps = this.frames.get(now)
@@ -220,7 +226,8 @@ export class Game {
           const distance = aimed ? Math.min(20, estimateDistance(aimed.box)) : 9
           const seconds = Math.max(0.3, distance / WEAPONS.fireball.fireball!.speed)
           this.fireball = { at: now + seconds * 1000, charge: e.charge }
-          this.shots++
+          this.rules.shot(false)
+          if (aimed) this.rules.warn(seconds * 1000)
           this.stage.throwFireball(distance, seconds, e.charge)
           this.sound.fireLevel(0)
           this.sound.play('whoosh', 0.8)
@@ -236,18 +243,18 @@ export class Game {
     this.stage.shot(id, [...r.hits.map((h) => ({ p: h.point, hit: true, distance: h.distance })), ...r.misses.map((p) => ({ p, hit: false, distance: 7 }))], this.arsenal.zoomed)
     this.sound.shot(id)
     buzz(id === 'rifle' ? 14 : id === 'pistol' ? 22 : 45)
-    this.shots++
-    if (r.hits.length) this.hits++
-    for (const h of r.hits) this.applyHit(h)
+    this.rules.shot(r.hits.length > 0)
+    for (const h of r.hits) this.applyHit(h, id)
   }
 
-  private applyHit(h: HitResult): void {
-    if (this.downUntil) return
-    const killed = this.enemy.damage(h.damage)
+  private applyHit(h: HitResult, weapon: WeaponId): void {
+    const result = this.rules.strike(h, weapon)
+    if (result === 'nothing') return
+    const killed = result === 'kill'
     this.number(h.point.x, h.point.y, h.damage, h.zone)
     this.hud.hit(h.zone, killed)
     this.sound.play(h.zone === 'head' ? 'head' : 'hit', 0.5, 0.02)
-    if (killed) this.kill(h.zone === 'head' ? 'Kopftreffer!' : 'Ausgeschaltet')
+    if (killed) this.celebrate(h.zone === 'head' ? 'Kopftreffer!' : 'Ausgeschaltet')
   }
 
   private updateFireball(now: number, people: PersonBox[]): void {
@@ -260,28 +267,21 @@ export class Game {
     this.sound.play('explosion', 1)
     buzz([60, 30, 40])
     if (!hit) return
-    this.hits++
-    this.applyHit(hit)
-    const b = spec.fireball!
-    this.enemy.burn(b.burn, b.burnTicks, b.burnTickMs, now)
+    this.rules.lateHit()
+    this.applyHit(hit, 'fireball')
   }
 
-  private updateEnemy(now: number, people: PersonBox[], dt: number): void {
+  private updateTarget(now: number, people: PersonBox[], dt: number): void {
     const near = nearest(people)
-    for (const t of this.enemy.tick(now)) {
-      if (near) this.number(near.x + near.w / 2, near.y + near.h * 0.3, t.damage, 'burn')
-      if (t.killed) this.kill('Verbrannt')
+    for (const e of this.rules.tick(now)) {
+      if (e.type === 'kill') this.celebrate(e.text)
+      else if (near) this.number(near.x + near.w / 2, near.y + near.h * 0.3, e.damage, 'burn')
     }
-    if (this.enemy.burning && near) this.stage.burnOn(near, dt)
-    if (this.downUntil && now >= this.downUntil) {
-      this.downUntil = 0
-      this.enemy.reset()
-    }
+    if (this.rules.burning && near) this.stage.burnOn(near, dt)
   }
 
-  private kill(text: string): void {
-    this.kills++
-    this.downUntil = performance.now() + DOWN_MS
+  /** Abschuss anzeigen (im Duell erst, wenn der andere ihn bestätigt) */
+  celebrate(text: string): void {
     this.hud.say(text)
     this.sound.play('kill', 0.6, 0)
     buzz([40, 40, 80])

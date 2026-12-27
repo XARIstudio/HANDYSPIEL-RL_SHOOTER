@@ -114,6 +114,18 @@ const SOUNDS = {
     const b = blip(930, 0.5)
     return make(0.6, (t, i) => (a[i] ?? 0) + (t > 0.09 ? (b[i - Math.floor(0.09 * RATE)] ?? 0) : 0))
   },
+  hurt: () => {
+    const n = filteredNoise((t) => 200 + 900 * Math.exp(-t * 30))
+    return make(0.28, (t) => Math.tanh(n(t) * 7 * Math.exp(-t * 16) + Math.sin(6.283 * (95 - 90 * t) * t) * 0.9 * Math.exp(-t * 14)) * 0.8)
+  },
+  died: () => {
+    const n = filteredNoise((t) => 500 * Math.exp(-t * 3) + 60)
+    return make(1.1, (t) => Math.tanh(n(t) * 5 * Math.exp(-t * 4) + Math.sin(6.283 * (150 - 55 * t) * t) * 0.6 * Math.exp(-t * 3)) * 0.8)
+  },
+  back: () => blip(520, 0.35, 500),
+  beep: () => blip(880, 0.12),
+  go: () => blip(1320, 0.5),
+  end: () => blip(660, 0.9, -160),
   whoosh,
   explosion,
   fireLoop,
@@ -129,6 +141,11 @@ export class Sound {
   private pending: number[] = []
 
   /** Muss direkt nach einem Tippen aufgerufen werden */
+  /** Schon einmal freigeschaltet? */
+  get ready(): boolean {
+    return this.ctx !== null
+  }
+
   unlock(): void {
     if (!this.ctx) {
       try {

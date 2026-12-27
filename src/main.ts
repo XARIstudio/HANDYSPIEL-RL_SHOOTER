@@ -1,15 +1,23 @@
 import './ui/style.css'
-import { Sound } from './audio'
+import { Sound, buzz } from './audio'
 import { Camera, inAppBrowser } from './camera'
 import { MediaPipeDetector } from './detect/mediapipe'
-import { MockDetector } from './detect/mock'
+import { MockDetector, still } from './detect/mock'
 import type { Detector } from './detect/types'
 import { Game } from './game'
+import { PeerTransport } from './net/peer'
+import { Session, type SessionEvent } from './net/session'
+import { newCode } from './net/transport'
 import { Stage } from './render/stage'
+import { Duel, Training } from './rules'
 import { button, el } from './ui/dom'
+import { RoomView, joinView, roomFromLink, scoreTable } from './ui/room'
+
+type Mode = { kind: 'solo' } | { kind: 'host' } | { kind: 'join'; code: string }
 
 const params = new URLSearchParams(location.search)
 const SAFE_KEY = 'rls-hinweis'
+const ID_KEY = 'rls-id'
 const app = document.getElementById('app')!
 
 const video = el('video')
@@ -27,6 +35,9 @@ let stage: Stage | null = null
 let detector: Detector | null = null
 let game: Game | null = null
 let playing = false
+const training = new Training()
+let mode: Mode = { kind: 'solo' }
+let room: { session: Session; view: RoomView; trouble: string | null; timer: number; beeped: number } | null = null
 let debugWanted = params.has('debug') && params.get('debug') !== '0'
 const portrait = matchMedia('(orientation: portrait)')
 
@@ -38,15 +49,17 @@ function show(cls: string, ...content: (Node | string)[]): void {
 
 function start(): void {
   playing = false
+  document.body.classList.remove('playing')
   const left = el('div', 'intro', '<h1>Real-Life-<br>Shooter</h1><p>Lasertag mit dem Handy. Die Kamera zeigt die echte Welt, das Handy ist die Waffe.</p>')
   if (inAppBrowser()) left.append(el('p', 'warn', 'Du bist in einem App-Browser. Öffne den Link in Safari oder Chrome, sonst geht die Kamera nicht.'))
   const right = el('div', 'menu')
-  right.append(button('primary', 'Solo testen', begin))
-  for (const t of ['Raum erstellen', 'Beitreten']) {
-    const b = button('', `${t}<small>kommt in Etappe 2</small>`, () => {})
-    b.disabled = true
-    right.append(b)
-  }
+  const invited = roomFromLink()
+  if (invited) right.append(button('primary', `Raum ${invited} beitreten`, () => begin({ kind: 'join', code: invited })))
+  right.append(
+    button(invited ? '' : 'primary', 'Raum erstellen', () => begin({ kind: 'host' })),
+    button('', invited ? 'Anderen Code eingeben' : 'Beitreten', () => show('dim', joinView((code) => begin({ kind: 'join', code }), start))),
+    button('', 'Solo testen', () => begin({ kind: 'solo' })),
+  )
   const dbg = el('label', 'check', '<input type="checkbox"> Testanzeige mit Messung')
   const box = dbg.querySelector('input')!
   box.checked = debugWanted
@@ -55,7 +68,8 @@ function start(): void {
   show('start', left, right)
 }
 
-function begin(): void {
+function begin(m: Mode): void {
+  mode = m
   let seen = false
   try {
     seen = localStorage.getItem(SAFE_KEY) === '1'
@@ -106,7 +120,7 @@ async function launch(): Promise<void> {
     await camera.start()
     stage ??= new Stage(canvas)
     if (!detector) {
-      const d = params.has('mock') ? new MockDetector() : new MediaPipeDetector(params.get('ki'))
+      const d = params.has('mock') ? new MockDetector(params.get('mock') === 'still' ? still : undefined) : new MediaPipeDetector(params.get('ki'))
       text.textContent = 'Personenerkennung wird geladen (beim ersten Mal etwa 17 MB) …'
       await d.init((f) => {
         bar.style.width = `${Math.round(f * 100)}%`
@@ -120,13 +134,17 @@ async function launch(): Promise<void> {
     fit()
     if (!game) {
       stage.warmUp()
-      game = new Game(camera, stage, detector, sound, pause)
+      game = new Game(camera, stage, detector, sound, training, pause)
       app.insertBefore(game.debug.canvas, screen)
       app.insertBefore(game.hud.root, screen)
       app.insertBefore(game.debug.root, screen)
     }
     game.setDebug(debugWanted)
-    play()
+    game.hud.middle('')
+    if (mode.kind === 'solo') {
+      game.rules = training
+      play()
+    } else openRoom()
   } catch (e) {
     console.error(e)
     camera.stop()
@@ -145,7 +163,7 @@ function play(): void {
 function pause(): void {
   playing = false
   game?.pause()
-  const card = el('div', 'card', '<h2>Pause</h2>')
+  const card = el('div', 'card', room ? '<h2>Menü</h2><p>Die Runde läuft weiter, du kannst getroffen werden.</p>' : '<h2>Pause</h2>')
   card.append(
     button('primary', 'Weiter', play),
     button('', game?.debugEnabled ? 'Testanzeige ausschalten' : 'Testanzeige einschalten', () => {
@@ -153,21 +171,176 @@ function pause(): void {
       game?.setDebug(debugWanted)
       play()
     }),
-    button('', 'Zähler zurücksetzen', () => {
-      game?.resetScore()
-      play()
-    }),
-    button('', 'Beenden', () => {
-      camera.stop()
-      document.body.classList.remove('playing')
-      start()
-    }),
   )
+  if (room) card.append(button('', 'Runde verlassen', leaveRoom))
+  else
+    card.append(
+      button('', 'Zähler zurücksetzen', () => {
+        training.reset()
+        play()
+      }),
+      button('', 'Beenden', () => {
+        camera.stop()
+        start()
+      }),
+    )
+  show('dim', card)
+}
+
+// ---------- 1 gegen 1 ----------
+
+/** Bleibt beim Neuladen gleich, damit man in die laufende Runde zurückkommt */
+function playerId(): string {
+  const fresh = crypto.randomUUID()
+  try {
+    const old = sessionStorage.getItem(ID_KEY)
+    if (old) return old
+    sessionStorage.setItem(ID_KEY, fresh)
+  } catch {
+    // privater Modus
+  }
+  return fresh
+}
+
+function openRoom(): void {
+  if (mode.kind === 'solo' || !game) return
+  closeRoom()
+  const host = mode.kind === 'host'
+  const code = mode.kind === 'join' ? mode.code : newCode()
+  // Code zufällig schon vergeben: einfach mit einem neuen nochmal
+  const net = new PeerTransport(host, code, openRoom)
+  const session = new Session(playerId(), net)
+  const r = { session, view: new RoomView(session, code, leaveRoom), trouble: null as string | null, timer: 0, beeped: 0 }
+  net.onTrouble = (t) => (r.trouble = t)
+  room = r
+  game.rules = new Duel(session)
+  if (!host) history.replaceState(null, '', `#raum=${code}`)
+  r.timer = window.setInterval(roomTick, 100)
+  showRoom()
+}
+
+function closeRoom(): void {
+  if (!room) return
+  clearInterval(room.timer)
+  room.session.leave()
+  room = null
+  game?.hud.middle('')
+}
+
+function leaveRoom(): void {
+  closeRoom()
+  game?.pause()
+  camera.stop()
+  history.replaceState(null, '', location.pathname + location.search)
+  start()
+}
+
+function showRoom(): void {
+  if (!room) return
+  playing = false
+  game?.pause()
+  document.body.classList.remove('playing')
+  room.view.update(room.trouble)
+  show('dim', room.view.root)
+}
+
+function roomTick(): void {
+  const r = room
+  if (!r || !game) return
+  r.session.tick()
+  for (const e of r.session.takeEvents()) {
+    roomEvent(e)
+    if (room !== r) return
+  }
+  const s = r.session
+  if (s.phase === 'lobby' || s.phase === 'results') return r.view.update(r.trouble)
+
+  const left = Math.ceil(s.left() / 1000)
+  const now = performance.now()
+  if (s.paused) game.hud.middle('Verbindung weg', `Runde steht. Warte noch ${Math.ceil(s.waitLeft() / 1000)} s …`)
+  else if (s.phase === 'countdown') {
+    game.hud.middle(String(left), 'Verteilt euch')
+    if (left <= 5 && r.beeped !== left) sound.play('beep', 0.5, 0)
+    r.beeped = left
+  } else if (!s.life.alive) game.hud.middle('Ausgeschaltet', `Wieder dabei in ${Math.max(1, Math.ceil((s.life.respawnAt - now) / 1000))} s`, 'dead')
+  else game.hud.middle('')
+}
+
+function roomEvent(e: SessionEvent): void {
+  if (!game || !room) return
+  const hud = game.hud
+  switch (e.type) {
+    case 'phase':
+      if (e.phase === 'countdown') {
+        game.refill()
+        play()
+      } else if (e.phase === 'running') {
+        // Nach dem Neuladen kommt man direkt hier an
+        if (e.from !== 'countdown') play()
+        game.refill()
+        hud.say('Los!')
+        sound.play('go', 0.6, 0)
+      } else {
+        if (e.phase === 'results') sound.play('end', 0.6, 0)
+        hud.middle('')
+        showRoom()
+      }
+      break
+    case 'hurt':
+      hud.hurt(e.damage, e.burn)
+      sound.play('hurt', e.burn ? 0.4 : 0.9)
+      buzz(e.burn ? 25 : 70)
+      break
+    case 'died':
+      sound.play('died', 0.9, 0)
+      buzz([120, 60, 200])
+      break
+    case 'respawned':
+      game.refill()
+      hud.say('Wieder dabei')
+      sound.play('back', 0.6, 0)
+      break
+    case 'killed':
+      game.celebrate('Ausgeschaltet')
+      break
+    case 'incoming':
+      hud.say('Feuerball! Weg da!', Math.max(700, e.ms))
+      sound.play('whoosh', 0.9)
+      break
+    case 'joined':
+      room.trouble = null
+      sound.play('back', 0.5, 0)
+      break
+    case 'left':
+      room.trouble = 'Der Gegner hat den Raum verlassen.'
+      break
+    case 'over':
+      roomOver(e.reason, room.session)
+      break
+  }
+}
+
+function roomOver(reason: Extract<SessionEvent, { type: 'over' }>['reason'], s: Session): void {
+  const text = {
+    full: 'In diesem Raum sind schon zwei Leute.',
+    version: 'Ihr habt verschiedene Versionen. Ladet beide die Seite neu.',
+    hostLeft: 'Der andere hat den Raum geschlossen.',
+    lost: 'Die Verbindung kam nicht zurück.',
+  }[reason]
+  closeRoom()
+  playing = false
+  game?.pause()
+  document.body.classList.remove('playing')
+  const card = el('div', 'card', `<h2>Raum geschlossen</h2><p>${text}</p>`)
+  if (s.round) card.append(scoreTable(s.self, s.lastRival))
+  if (reason === 'lost') card.append(button('primary', 'Nochmal verbinden', openRoom))
+  card.append(button(reason === 'lost' ? '' : 'primary', 'Zum Start', leaveRoom))
   show('dim', card)
 }
 
 function fail(message: string): void {
   playing = false
+  closeRoom()
   game?.pause()
   const card = el('div', 'card', '<h2>Das hat nicht geklappt</h2>')
   const p = el('p')
@@ -204,6 +377,8 @@ function wake(): void {
 
 camera.onLost = fail
 window.addEventListener('resize', fit)
+// Das iPhone hält den Ton nach einem Anruf oder App-Wechsel an, bis man tippt
+window.addEventListener('pointerdown', () => sound.ready && sound.unlock())
 document.addEventListener('visibilitychange', wake)
 portrait.addEventListener('change', wake)
 // iPhone: Zoomen mit zwei Fingern verhindern

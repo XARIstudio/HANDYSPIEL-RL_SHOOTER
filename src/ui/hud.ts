@@ -1,5 +1,6 @@
 import type { Zone } from '../combat/hit'
 import { MAX_HEALTH, WEAPONS, WEAPON_ORDER, type WeaponId } from '../combat/weapons'
+import type { Status } from '../rules'
 import { button, el } from './dom'
 import { FIRE_ICON, PAUSE_ICON, RELOAD_ICON, WEAPON_ICONS, ZOOM_ICON } from './icons'
 
@@ -23,11 +24,9 @@ export interface HudState {
   aim: Zone | null
   distance: number | null
   scoped: boolean
-  hp: number
-  down: boolean
-  kills: number
-  shots: number
-  hits: number
+  target: 'up' | 'down' | 'safe'
+  armed: boolean
+  status: Status
 }
 
 /** Anzeigen und Knöpfe im Spiel. Schreibt nur ins DOM, wenn sich etwas ändert. */
@@ -38,6 +37,10 @@ export class Hud {
   private scope = el('div', 'scope', '<div class="lens"></div>')
   private numbers = el('div', 'numbers')
   private notice = el('div', 'notice')
+  private wound = el('div', 'wound')
+  private center = el('div', 'center')
+  private clock = el('div', 'clock', '<strong></strong><span></span>')
+  private hpLabel = el('label')
   private hpFill = el('span')
   private hpText = el('em')
   private kills = el('strong', '', '0')
@@ -57,7 +60,7 @@ export class Hud {
     const target = el('div', 'target')
     const bar = el('div', 'bar')
     bar.append(this.hpFill)
-    target.append(el('label', '', 'Übungsziel'), bar, this.hpText)
+    target.append(this.hpLabel, bar, this.hpText)
 
     const score = el('div', 'score')
     const k = el('div')
@@ -93,7 +96,7 @@ export class Hud {
     const right = el('div', 'right')
     right.append(this.zoomBtn, this.reloadBtn, this.fire)
 
-    this.root.append(this.scope, this.numbers, this.cross, this.marker, this.range, target, score, button('round pause', PAUSE_ICON, () => act.pause(), 'Pause'), this.notice, ammo, bars, right)
+    this.root.append(this.scope, this.wound, this.numbers, this.cross, this.marker, this.range, target, score, button('round pause', PAUSE_ICON, () => act.pause(), 'Pause'), this.notice, this.clock, this.center, ammo, bars, right)
     // Kein Kontextmenü und keine Lupe beim langen Drücken
     this.root.addEventListener('contextmenu', (e) => e.preventDefault())
     this.root.addEventListener('touchstart', (e) => { if (!(e.target as Element).closest('.pause')) e.preventDefault() }, { passive: false })
@@ -117,15 +120,29 @@ export class Hud {
     this.set('busy', s.reload > 0 || (s.weapon === 'fireball' && s.fireCooldown > 0), (v) => this.fire.classList.toggle('busy', v))
 
     this.set('gap', Math.round(Math.min(130, s.spreadPx)), (v) => this.cross.style.setProperty('--gap', `${v + 5}px`))
-    this.set('aim', s.down ? 'down' : (s.aim ?? ''), (v) => (this.cross.dataset.aim = v))
+    this.set('aim', s.target !== 'up' && s.aim ? s.target : (s.aim ?? ''), (v) => (this.cross.dataset.aim = v))
     this.set('range', s.distance === null ? '' : `${s.distance < 10 ? s.distance.toFixed(1).replace('.', ',') : Math.round(s.distance)} m`, (v) => (this.range.textContent = v))
     this.set('scoped', s.scoped, (v) => this.root.classList.toggle('scoped', v))
-    this.set('hp', s.hp, (v) => {
+    this.set('armed', s.armed, (v) => this.root.classList.toggle('unarmed', !v))
+    const st = s.status
+    this.set('kind', st.kind, (v) => {
+      this.root.dataset.kind = v
+      this.hpLabel.textContent = v === 'solo' ? 'Übungsziel' : 'Leben'
+    })
+    this.set('hp', st.hp, (v) => {
       this.hpFill.style.width = `${(v / MAX_HEALTH) * 100}%`
       this.hpText.textContent = String(v)
     })
-    this.set('kills', s.kills, (v) => (this.kills.textContent = String(v)))
-    this.set('rate', s.shots ? `${s.hits} von ${s.shots} getroffen` : 'Noch kein Schuss', (v) => (this.rate.textContent = v))
+    if (st.kind === 'solo') {
+      this.set('kills', st.kills, (v) => (this.kills.textContent = String(v)))
+      this.set('rate', st.shots ? `${st.hits} von ${st.shots} getroffen` : 'Noch kein Schuss', (v) => (this.rate.textContent = v))
+    } else {
+      this.set('time', time(st.left), (v) => (this.clock.firstElementChild!.textContent = v))
+      this.set('points', `Du ${st.mine} : ${st.theirs} Gegner`, (v) => (this.clock.lastElementChild!.textContent = v))
+      this.set('late', st.left < 30_000, (v) => this.clock.classList.toggle('late', v))
+      this.set('safe', st.safe, (v) => this.root.classList.toggle('safe', v))
+      this.set('weak', st.alive && st.hp <= 30, (v) => this.root.classList.toggle('weak', v))
+    }
   }
 
   /** Treffer-Kreuz in der Mitte */
@@ -143,6 +160,26 @@ export class Hud {
     n.addEventListener('animationend', () => n.remove())
     this.numbers.append(n)
     while (this.numbers.childElementCount > 14) this.numbers.firstElementChild!.remove()
+  }
+
+  /** Selbst getroffen: roter Rand, je stärker desto mehr */
+  hurt(damage: number, burn: boolean): void {
+    this.wound.className = `wound${burn ? ' burn' : ''}`
+    this.wound.style.setProperty('--force', String(Math.min(1, 0.45 + damage / 80)))
+    void this.wound.offsetWidth
+    this.wound.classList.add('go')
+  }
+
+  /** Große Anzeige in der Mitte (Countdown, ausgeschieden, Verbindung weg), leer = weg */
+  middle(big: string, small = '', kind = ''): void {
+    this.set('middle', `${big}|${small}|${kind}`, () => {
+      this.center.className = `center ${kind}`
+      const b = el('strong')
+      b.textContent = big
+      const s = el('span')
+      s.textContent = small
+      this.center.replaceChildren(...(big ? [b, s] : []))
+    })
   }
 
   say(text: string, ms = 1400): void {
@@ -182,4 +219,9 @@ export class Hud {
     this.last.set(key, value)
     apply(value)
   }
+}
+
+export function time(ms: number): string {
+  const s = Math.ceil(ms / 1000)
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
