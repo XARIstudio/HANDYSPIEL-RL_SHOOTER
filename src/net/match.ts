@@ -1,4 +1,4 @@
-import type { Mode, PlayerInfo, Phase, Snapshot } from './messages'
+import { hasTeams, type Mode, type PlayerInfo, type Phase, type Snapshot } from './messages'
 
 export const COUNTDOWN_MS = 10_000
 export const MAX_PLAYERS = 6
@@ -8,6 +8,8 @@ export const REJOIN_MS = 15_000
 export const AWAY_MS = 60_000
 export const MINUTES = [3, 5, 10]
 export const MAX_NAME = 12
+/** Wer so viele Flaggen geholt hat, gewinnt sofort */
+export const WIN_CAPS = 3
 
 interface Player extends PlayerInfo {
   lostAt: number
@@ -23,6 +25,8 @@ export class Match {
   private last = 0
   private players: Player[] = []
   private teamKills: [number, number] = [0, 0]
+  private caps: [number, number] = [0, 0]
+  private flags: [string | null, string | null] = [null, null]
   private deaths = new Set<string>()
 
   join(id: string, name = ''): 'ok' | 'full' | 'busy' {
@@ -37,12 +41,13 @@ export class Match {
     let n = 1
     while (this.players.some((p) => p.name === `Spieler ${n}`)) n++
     const team = this.size(0) <= this.size(1) ? 0 : 1
-    this.players.push({ id, name: cleanName(name) || `Spieler ${n}`, team, look: 0, ready: false, online: true, played: false, lostAt: 0, kills: 0, deaths: 0, shots: 0, hits: 0 })
+    this.players.push({ id, name: cleanName(name) || `Spieler ${n}`, team, look: 0, ready: false, online: true, played: false, lostAt: 0, kills: 0, deaths: 0, shots: 0, hits: 0, caps: 0 })
     return 'ok'
   }
 
   leave(id: string): void {
     if (!this.find(id)) return
+    this.dropFlag(id)
     this.players = this.players.filter((p) => p.id !== id)
     if (this.live) {
       // Zu dritt oder mehr geht es ohne die Person weiter
@@ -58,6 +63,8 @@ export class Match {
     if (!p || !p.online) return
     p.online = false
     p.ready = false
+    // Wer weg ist, kann nicht getroffen werden, also auch keine Flagge festhalten
+    this.dropFlag(id)
     p.lostAt = now
   }
 
@@ -113,12 +120,38 @@ export class Match {
     if (!v) return false
     this.deaths.add(deathId)
     v.deaths++
+    this.dropFlag(victim)
     const k = this.find(by)
-    if (k && k !== v && !(this.mode === 'teams' && k.team === v.team)) {
+    if (k && k !== v && !(hasTeams(this.mode) && k.team === v.team)) {
       k.kills++
       this.teamKills[k.team]++
     }
     return true
+  }
+
+  /**
+   * Spieler steht vor der Flagge von team. Fremde Flagge: mitnehmen. Eigene, mit der fremden
+   * in der Tasche: Punkt. Mehrfach gemeldet ändert nichts.
+   */
+  touch(id: string, team: number, round: number): boolean {
+    const p = this.find(id)
+    if (this.mode !== 'ctf' || this.phase !== 'running' || this.paused || round !== this.round || !p?.online || (team !== 0 && team !== 1)) return false
+    if (team !== p.team) {
+      if (this.flags[team] !== null) return false
+      this.flags[team] = id
+      return true
+    }
+    const other = 1 - team
+    if (this.flags[other] !== id) return false
+    this.flags[other] = null
+    p.caps++
+    if (++this.caps[p.team] >= WIN_CAPS) this.finish()
+    return true
+  }
+
+  /** Flagge ist sofort wieder zu Hause, sonst müsste man sie am Boden suchen */
+  private dropFlag(id: string): void {
+    for (const t of [0, 1]) if (this.flags[t] === id) this.flags[t] = null
   }
 
   /** Steht nur, wenn ohne die Fehlenden kein Gegner mehr da ist */
@@ -150,6 +183,8 @@ export class Match {
       round: this.round,
       paused: this.paused,
       teams: [...this.teamKills],
+      caps: [...this.caps],
+      flags: [...this.flags],
       players: this.players.map(({ lostAt: _, ...p }) => p),
     }
   }
@@ -177,12 +212,15 @@ export class Match {
     this.round++
     this.deaths.clear()
     this.teamKills = [0, 0]
-    for (const p of this.players) Object.assign(p, { ready: false, played: true, kills: 0, deaths: 0, shots: 0, hits: 0 })
+    this.caps = [0, 0]
+    this.flags = [null, null]
+    for (const p of this.players) Object.assign(p, { ready: false, played: true, kills: 0, deaths: 0, shots: 0, hits: 0, caps: 0 })
   }
 
   private finish(): void {
     this.phase = 'results'
     this.left = 0
+    this.flags = [null, null]
     for (const p of this.players) p.ready = false
   }
 }

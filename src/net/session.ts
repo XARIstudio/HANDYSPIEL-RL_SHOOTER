@@ -3,7 +3,7 @@ import { Life, type LifeEvent } from '../combat/life'
 import type { WeaponId } from '../combat/weapons'
 import type { Look } from '../detect/look'
 import { AWAY_MS, Match, REJOIN_MS } from './match'
-import { PROTOCOL, readMessage, type Message, type Mode, type Phase, type PlayerInfo, type Snapshot } from './messages'
+import { hasTeams, PROTOCOL, readMessage, type Message, type Mode, type Phase, type PlayerInfo, type Snapshot } from './messages'
 import type { Transport } from './transport'
 
 const BEAT_MS = 1000
@@ -15,7 +15,9 @@ export type SessionEvent =
   | LifeEvent
   | { type: 'phase'; phase: Phase; from: Phase }
   | { type: 'killed'; victim: string; weapon: WeaponId }
-  | { type: 'incoming'; ms: number }
+  | { type: 'incoming'; ms: number; weapon: WeaponId }
+  /** team = wessen Flagge. lost = der Träger ist ausgeschaltet oder weg, sie ist wieder zu Hause */
+  | { type: 'flag'; what: 'taken' | 'scored' | 'lost'; team: number; who: string }
   /** Jemand anderes hat jemanden ausgeschaltet */
   | { type: 'feed'; by: string; victim: string }
   | { type: 'joined' }
@@ -27,6 +29,8 @@ interface Remote {
   hp: number
   alive: boolean
   safe: boolean
+  shield: boolean
+  frozen: boolean
 }
 
 export type State = 'up' | 'down' | 'safe'
@@ -41,7 +45,7 @@ export class Session {
   shots = 0
   hits = 0
   private match: Match | null = null
-  private snap: Snapshot = { phase: 'lobby', mode: 'ffa', left: 0, minutes: 5, round: 0, paused: false, teams: [0, 0], players: [] }
+  private snap: Snapshot = { phase: 'lobby', mode: 'ffa', left: 0, minutes: 5, round: 0, paused: false, teams: [0, 0], caps: [0, 0], flags: [null, null], players: [] }
   private snapAt = 0
   private events: SessionEvent[] = []
   private remotes = new Map<string, Remote>()
@@ -92,6 +96,15 @@ export class Session {
     return this.snap.teams
   }
 
+  get caps(): readonly [number, number] {
+    return this.snap.caps
+  }
+
+  /** Träger der Flagge von Team A und B */
+  get flags(): readonly [string | null, string | null] {
+    return this.snap.flags
+  }
+
   get minutes(): number {
     return this.snap.minutes
   }
@@ -122,7 +135,7 @@ export class Session {
 
   isMate(id: string): boolean {
     const other = this.snap.players.find((p) => p.id === id)
-    return this.mode === 'teams' && other !== undefined && other.team === this.self?.team
+    return hasTeams(this.mode) && other !== undefined && other.team === this.self?.team
   }
 
   state(id: string): State {
@@ -130,6 +143,14 @@ export class Session {
     if (this.snap.players.find((p) => p.id === id)?.online === false) return 'down'
     const r = this.remotes.get(id)
     return !r ? 'up' : !r.alive ? 'down' : r.safe ? 'safe' : 'up'
+  }
+
+  shielded(id: string): boolean {
+    return this.state(id) !== 'down' && this.remotes.get(id)?.shield === true
+  }
+
+  frozen(id: string): boolean {
+    return this.state(id) !== 'down' && this.remotes.get(id)?.frozen === true
   }
 
   /** Gast: steht die Leitung zum Host? */
@@ -221,9 +242,31 @@ export class Session {
     if (this.armed && !this.isMate(to)) this.route({ t: 'hit', to, id: this.nextId(), by: this.me, weapon, zone, damage })
   }
 
-  /** Vorwarnung: Feuerball ist unterwegs */
-  warn(to: string, ms: number): void {
-    if (this.armed && !this.isMate(to)) this.route({ t: 'incoming', to, ms })
+  /** Vorwarnung: da kommt etwas geflogen */
+  warn(to: string, ms: number, weapon: WeaponId): void {
+    if (this.armed && !this.isMate(to)) this.route({ t: 'incoming', to, ms, weapon })
+  }
+
+  raiseShield(): void {
+    if (!this.armed) return
+    this.life.raiseShield(this.clock())
+    this.beat()
+  }
+
+  /** Die Kamera sieht die Flagge von team. Meldet nur, wenn es etwas bewirkt. */
+  touchFlag(team: number): 'done' | 'taken' | 'nothing' {
+    const me = this.self
+    if (this.mode !== 'ctf' || !this.armed || !me) return 'nothing'
+    if (team !== me.team && this.flags[team] !== null) return this.flags[team] === this.me ? 'nothing' : 'taken'
+    if (team === me.team && this.flags[1 - team] !== this.me) return 'nothing'
+    if (this.match) this.touched(this.match, this.me, team, this.round)
+    else this.toHost({ t: 'flag', id: this.me, team, round: this.round })
+    return 'done'
+  }
+
+  private touched(match: Match, who: string, team: number, round: number): void {
+    const alive = who === this.me ? this.life.alive : this.state(who) !== 'down'
+    if (alive && match.touch(who, team, round)) this.publish()
   }
 
   tick(): void {
@@ -354,7 +397,7 @@ export class Session {
         this.keepLook(match, m.id, m.look)
         break
       case 'beat':
-        this.remotes.set(who, { hp: m.hp, alive: m.alive, safe: m.safe })
+        this.remotes.set(who, remote(m))
         match.stats(who, m.shots, m.hits, m.round)
         this.relay(link, { ...m, id: who })
         break
@@ -363,6 +406,9 @@ export class Session {
         break
       case 'incoming':
         this.route(m)
+        break
+      case 'flag':
+        this.touched(match, who, m.team, m.round)
         break
       case 'death':
         if (m.victim === who) this.countDeath(m)
@@ -390,7 +436,7 @@ export class Session {
         break
       }
       case 'beat':
-        this.remotes.set(m.id, { hp: m.hp, alive: m.alive, safe: m.safe })
+        this.remotes.set(m.id, remote(m))
         break
       case 'look':
         this.looks.set(m.id, m.look)
@@ -426,7 +472,7 @@ export class Session {
       if (this.phase !== 'running' || this.paused || this.isMate(m.by)) return
       this.lifeEvents(this.life.hit(m, this.clock()))
       this.beat()
-    } else if (this.phase === 'running' && this.life.alive) this.events.push({ type: 'incoming', ms: m.ms })
+    } else if (this.phase === 'running' && this.life.alive) this.events.push({ type: 'incoming', ms: m.ms, weapon: m.weapon })
   }
 
   private sawDeath(m: Extract<Message, { t: 'death' }>): void {
@@ -467,7 +513,7 @@ export class Session {
   private beat(): void {
     const now = this.clock()
     this.lastBeat = now
-    const m: Message = { t: 'beat', id: this.me, hp: this.life.hp, alive: this.life.alive, safe: this.life.safe(now), shots: this.shots, hits: this.hits, round: this.round }
+    const m: Message = { t: 'beat', id: this.me, hp: this.life.hp, alive: this.life.alive, safe: this.life.safe(now), shield: this.life.shielded(now), frozen: this.life.frozen(now), shots: this.shots, hits: this.hits, round: this.round }
     this.match?.stats(this.me, this.shots, this.hits, this.round)
     for (const l of this.links.keys()) this.net.send(l, m)
     if (this.match) this.publish()
@@ -483,6 +529,7 @@ export class Session {
   private accept(s: Snapshot): void {
     const from = this.snap.phase
     const newRound = s.round !== this.snap.round
+    if (!newRound) this.flagEvents(this.snap, s)
     this.snap = s
     this.snapAt = this.clock()
     if (newRound) {
@@ -493,6 +540,19 @@ export class Session {
     }
     for (const p of s.players) if (p.played) this.roster.set(p.id, p)
     if (from !== s.phase) this.events.push({ type: 'phase', phase: s.phase, from })
+  }
+
+  /** Aus zwei Ständen ablesen, was mit den Flaggen passiert ist */
+  private flagEvents(a: Snapshot, b: Snapshot): void {
+    for (const team of [0, 1]) {
+      const was = a.flags[team]
+      const is = b.flags[team]
+      if (was === is) continue
+      const scored = b.caps[1 - team] > a.caps[1 - team]
+      // Am Rundenende verschwindet die Flagge einfach
+      if (was && (scored || b.phase === 'running')) this.events.push({ type: 'flag', what: scored ? 'scored' : 'lost', team, who: was })
+      if (is) this.events.push({ type: 'flag', what: 'taken', team, who: is })
+    }
   }
 
   private sendAll(m: Message): void {
@@ -513,4 +573,8 @@ export class Session {
     this.events.push({ type: 'over', reason })
     this.net.close()
   }
+}
+
+function remote(m: Extract<Message, { t: 'beat' }>): Remote {
+  return { hp: m.hp, alive: m.alive, safe: m.safe, shield: m.shield, frozen: m.frozen }
 }

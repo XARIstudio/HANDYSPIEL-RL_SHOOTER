@@ -1,4 +1,4 @@
-import type { WeaponId } from './combat/weapons'
+import { isGun, type GunId, type WeaponId } from './combat/weapons'
 import { CYCLE, RELOAD } from './render/viewmodel'
 
 /** Schüsse und Mechanik sind selbst gerechnete Aufnahmen, die kurzen Signaltöne entstehen direkt hier. */
@@ -67,7 +67,7 @@ for (const [path, url] of Object.entries(import.meta.glob<string>('./assets/sfx/
   ;(FILES[/^sting/.test(name) ? name : name.replace(/\d$/, '')] ??= []).push(url)
 }
 
-export type SoundName = keyof typeof SOUNDS | 'dry' | 'magOut' | 'magIn' | 'rackBack' | 'rackFwd' | 'pumpBack' | 'pumpFwd' | 'boltUp' | 'boltDown' | 'shell' | 'draw' | 'casing' | 'hull' | 'hit' | 'head' | 'explosion' | 'whoosh' | 'sting1' | 'sting2' | 'sting3' | 'sting4' | Exclude<WeaponId, 'fireball'>
+export type SoundName = keyof typeof SOUNDS | 'dry' | 'magOut' | 'magIn' | 'rackBack' | 'rackFwd' | 'pumpBack' | 'pumpFwd' | 'boltUp' | 'boltDown' | 'shell' | 'draw' | 'casing' | 'hull' | 'hit' | 'head' | 'explosion' | 'whoosh' | 'sting1' | 'sting2' | 'sting3' | 'sting4' | 'zap' | 'crackle' | 'iceThrow' | 'iceHit' | 'freeze' | 'plate' | 'shieldUp' | 'shieldDown' | 'pinPull' | 'clink' | 'flagTaken' | 'flagScore' | 'flagLost' | GunId
 
 export class Sound {
   private ctx: AudioContext | null = null
@@ -150,7 +150,7 @@ export class Sound {
   }
 
   shot(id: WeaponId): void {
-    if (id === 'fireball') return
+    if (!isGun(id)) return
     this.play(id, id === 'rifle' ? 0.72 : id === 'pistol' ? 0.82 : 1, 0.025)
     if (id === 'shotgun') {
       this.later(CYCLE.shotgun.back[0], 'pumpBack', 0.55)

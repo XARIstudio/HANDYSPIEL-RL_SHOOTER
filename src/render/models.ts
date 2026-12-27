@@ -1,14 +1,13 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import type { WeaponId } from '../combat/weapons'
+import type { GunId } from '../combat/weapons'
+import grenadeUrl from '../assets/models/grenade.glb?url'
 import pistolUrl from '../assets/models/pistol.glb?url'
 import rifleUrl from '../assets/models/rifle.glb?url'
 import shotgunUrl from '../assets/models/shotgun.glb?url'
 import sniperUrl from '../assets/models/sniper.glb?url'
 
 /** Die Modelle baut blender/build.py. Dort stehen auch die Maße, die hier wieder auftauchen. */
-
-export type GunId = Exclude<WeaponId, 'fireball'>
 
 export interface WeaponModel {
   root: THREE.Group
@@ -74,6 +73,15 @@ export async function loadModels(progress: (f: number) => void): Promise<Record<
     }),
   )
   return Object.fromEntries(list) as Record<GunId, WeaponModel>
+}
+
+/** Handgranate: Bügel und Splint sind eigene Teile */
+export async function loadGrenade(): Promise<{ root: THREE.Group; lever: THREE.Object3D | null; pin: THREE.Object3D | null }> {
+  const { scene } = await new GLTFLoader().loadAsync(grenadeUrl)
+  scene.traverse((o) => o instanceof THREE.Mesh && (o.material = finish(o.material)))
+  const root = new THREE.Group()
+  root.add(scene)
+  return { root, lever: scene.getObjectByName('lever') ?? null, pin: scene.getObjectByName('pin') ?? null }
 }
 
 const glass = new THREE.MeshStandardMaterial({ color: 0x223a55, metalness: 0.9, roughness: 0.06, transparent: true, opacity: 0.32 })

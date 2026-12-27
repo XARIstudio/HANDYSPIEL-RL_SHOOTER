@@ -1,4 +1,4 @@
-import { degToUnits, estimateDistance, fullHeight, type PersonBox, type Point } from './geometry'
+import { degToUnits, estimateDistance, FOV_LONG_DEG, fullHeight, type PersonBox, type Point } from './geometry'
 import type { WeaponSpec } from './weapons'
 
 export type Zone = 'head' | 'body'
@@ -81,10 +81,10 @@ export function resolveShot(boxes: PersonBox[], spec: WeaponSpec, spreadDeg: num
   return { hits, misses }
 }
 
-/** Feuerball bei Ankunft: Wer steht jetzt im Fadenkreuz? charge 0..1 */
-export function resolveFireball(boxes: PersonBox[], spec: WeaponSpec, charge: number): HitResult | null {
-  if (!spec.fireball) return null
-  const target = personAt(boxes, { x: 0, y: 0 }, degToUnits(spec.fireball.radiusDeg))
+/** Feuerball oder Eis bei Ankunft: Wer steht jetzt im Fadenkreuz? charge 0..1 */
+export function resolveFlight(boxes: PersonBox[], spec: WeaponSpec, charge: number): HitResult | null {
+  if (!spec.flight) return null
+  const target = personAt(boxes, { x: 0, y: 0 }, degToUnits(spec.flight.radiusDeg))
   if (!target) return null
   return {
     targetId: target.box.id,
@@ -94,4 +94,61 @@ export function resolveFireball(boxes: PersonBox[], spec: WeaponSpec, charge: nu
     point: { x: 0, y: 0 },
     distance: estimateDistance(target.box),
   }
+}
+
+/** So breit ist das Bild in einem Meter Entfernung */
+export const VIEW_AT_1M = 2 * Math.tan((FOV_LONG_DEG / 2) * (Math.PI / 180))
+
+const middle = (b: PersonBox): Point => ({ x: b.x + b.w / 2, y: b.y + fullHeight(b) * 0.35 })
+
+/** Grobe Lage im Raum: seitlich und nach vorne, in Metern */
+function ground(p: Point, distance: number): { side: number; ahead: number } {
+  return { side: p.x * distance * VIEW_AT_1M, ahead: distance }
+}
+
+function apart(a: { side: number; ahead: number }, b: { side: number; ahead: number }): number {
+  // Die Entfernung ist nur geschätzt, deshalb zählt der Abstand nach vorne weniger
+  return Math.hypot(a.side - b.side, (a.ahead - b.ahead) * 0.7)
+}
+
+/** Blitz: trifft sofort und springt auf Nachbarn über. Reihenfolge = Weg des Blitzes. */
+export function resolveLightning(boxes: PersonBox[], spec: WeaponSpec): HitResult[] {
+  const c = spec.chain
+  const first = c && personAt(boxes, { x: 0, y: 0 }, degToUnits(c.radiusDeg))?.box
+  if (!c || !first || estimateDistance(first) > c.range) return []
+  const out: HitResult[] = []
+  const rest = boxes.filter((b) => b !== first)
+  let damage = spec.damage
+  let now: PersonBox | undefined = first
+  while (now) {
+    const distance = estimateDistance(now)
+    out.push({ targetId: now.id, zone: 'body', damage: Math.round(damage), pellets: 1, point: middle(now), distance })
+    if (out.length > c.jumps) break
+    damage *= c.keep
+    const here = ground(middle(now), distance)
+    const next: { b: PersonBox; d: number } | undefined = rest.map((b) => ({ b, d: apart(here, ground(middle(b), estimateDistance(b))) })).filter((x) => x.d <= c.meters).sort((a, b) => a.d - b.d)[0]
+    now = next?.b
+    if (now) rest.splice(rest.indexOf(now), 1)
+  }
+  return out
+}
+
+/** Granate: alle im Umkreis, die gerade zu sehen sind. Wer in Deckung ist, bleibt heil. */
+export function resolveBlast(boxes: PersonBox[], spec: WeaponSpec, at: Point, distance: number): HitResult[] {
+  const b = spec.blast
+  if (!b) return []
+  const here = ground(at, distance)
+  const out: HitResult[] = []
+  for (const box of boxes) {
+    const d = estimateDistance(box)
+    const gap = apart(here, ground(middle(box), d))
+    if (gap <= b.meters) out.push({ targetId: box.id, zone: 'body', damage: Math.round(spec.damage * (1 - (gap / b.meters) * (1 - b.edge))), pellets: 1, point: middle(box), distance: d })
+  }
+  return out
+}
+
+/** Wurfweite in Metern */
+export function throwDistance(spec: WeaponSpec, charge: number): number {
+  const b = spec.blast
+  return b ? b.near + (b.far - b.near) * Math.min(1, Math.max(0, charge)) : 0
 }

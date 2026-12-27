@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Arsenal, type ArsenalEvent } from '../src/combat/arsenal'
-import { SWITCH_MS, WEAPONS } from '../src/combat/weapons'
+import { RETURN_MS, SWITCH_MS, WEAPONS } from '../src/combat/weapons'
 
 /** Lässt die Zeit in Bildschritten laufen und sammelt Ereignisse */
 function run(a: Arsenal, from: number, to: number, step = 16): ArsenalEvent[] {
@@ -116,11 +116,15 @@ describe('Feuerball', () => {
     a.press(1000)
     run(a, 1000, 1450)
     a.release(1450)
-    const e = a.takeEvents()
-    expect(e).toMatchObject([{ type: 'throw', charge: 0.5 }])
-    a.press(2000)
-    expect(count(run(a, 2000, 7400), 'chargeStart')).toBe(0)
-    expect(count(run(a, 7400, 7500), 'chargeStart')).toBe(1)
+    expect(a.takeEvents()).toMatchObject([{ type: 'throw', weapon: 'fireball', charge: 0.5 }])
+    run(a, 1450, 2000)
+    // Lädt noch: bleibt bei der Waffe
+    a.select('fireball', 5000)
+    expect(a.current).toBe('pistol')
+    expect(a.takeEvents()).toMatchObject([{ type: 'dry' }])
+    a.select('fireball', 7460)
+    a.press(7900)
+    expect(count(a.takeEvents(), 'chargeStart')).toBe(1)
   })
 
   it('zu kurz gehalten kostet nichts', () => {
@@ -131,5 +135,59 @@ describe('Feuerball', () => {
     a.release(1100)
     expect(a.takeEvents()).toMatchObject([{ type: 'chargeCancel' }])
     expect(a.cooldown('fireball', 1100)).toBe(0)
+  })
+})
+
+describe('Attacken', () => {
+  it('Blitz und Eis gehen sofort beim Drücken, danach kommt die letzte Waffe zurück', () => {
+    for (const id of ['lightning', 'ice'] as const) {
+      const a = new Arsenal()
+      a.select('shotgun', 0)
+      a.select(id, 1000)
+      a.press(1500)
+      expect(a.takeEvents().at(-1)).toMatchObject({ type: 'throw', weapon: id })
+      a.release(1550)
+      run(a, 1550, 1500 + RETURN_MS + 20)
+      expect(a.current).toBe('shotgun')
+      expect(a.cooldown(id, 2000)).toBeGreaterThan(0.9)
+    }
+  })
+
+  it('wer selbst eine Waffe wählt, wird nicht zurückgeschaltet', () => {
+    const a = new Arsenal()
+    a.select('ice', 0)
+    a.press(500)
+    a.release(520)
+    a.select('sniper', 600)
+    run(a, 600, 3000)
+    expect(a.current).toBe('sniper')
+  })
+
+  it('Schild geht nebenbei, die Waffe bleibt in der Hand', () => {
+    const a = new Arsenal()
+    a.select('shield', 1000)
+    a.select('shield', 1100)
+    expect(a.current).toBe('pistol')
+    expect(count(a.takeEvents(), 'shield')).toBe(1)
+    a.select('shield', 1000 + WEAPONS.shield.intervalMs)
+    expect(count(a.takeEvents(), 'shield')).toBe(1)
+  })
+
+  it('eingefroren: kein Schuss, kein Nachladen, aber der Schild geht', () => {
+    const a = new Arsenal()
+    a.press(0)
+    a.release(10)
+    a.takeEvents()
+    a.freeze(3000)
+    a.press(1000)
+    a.reload(1000)
+    a.select('shield', 1000)
+    const e = [...a.takeEvents(), ...run(a, 1000, 2900)]
+    expect(count(e, 'shot')).toBe(0)
+    expect(count(e, 'reloadStart')).toBe(0)
+    expect(count(e, 'shield')).toBe(1)
+    a.release(2950)
+    a.press(3100)
+    expect(count(a.takeEvents(), 'shot')).toBe(1)
   })
 })

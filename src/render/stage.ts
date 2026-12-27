@@ -1,9 +1,11 @@
 import * as THREE from 'three'
-import { FOV_LONG_DEG, type PersonBox, type Point } from '../combat/geometry'
-import type { WeaponId } from '../combat/weapons'
+import { type PersonBox, type Point } from '../combat/geometry'
+import { VIEW_AT_1M as REAL } from '../combat/hit'
+import { isGun, type AttackId, type GunId, type WeaponId } from '../combat/weapons'
+import { Bolts, IceCage, IceShard, PANE_DEPTH, Shields } from './attacks'
 import { FireOrb } from './fire'
 import { Flipbooks, type Sprite } from './flipbook'
-import { loadModels, type GunId, type WeaponModel } from './models'
+import { loadGrenade, loadModels, type WeaponModel } from './models'
 import { createAtlas, Particles, Tex } from './particles'
 import { Surround } from './surround'
 import { ViewModel } from './viewmodel'
@@ -11,7 +13,8 @@ import { ViewModel } from './viewmodel'
 const FOV = 50
 /** Tiefe, in der Effekte am Ziel gezeichnet werden */
 const FX_DEPTH = 6
-const REAL = 2 * Math.tan((FOV_LONG_DEG / 2) * (Math.PI / 180))
+const GRAVITY = 9.8
+type Grenade = Awaited<ReturnType<typeof loadGrenade>>
 const ORB_HOME = new THREE.Vector3(0.075, -0.115, -0.5)
 
 const FLASH: Record<GunId, { size: number; alpha: number; smoke: number; light: number; star: boolean }> = {
@@ -49,6 +52,16 @@ interface Flight {
   t: number
   duration: number
   charge: number
+  ice: boolean
+}
+
+/** Granate in echten Metern: rechts, oben, nach vorne (negativ) */
+interface Thrown {
+  at: THREE.Vector3
+  v: THREE.Vector3
+  spin: THREE.Vector3
+  floor: number
+  age: number
 }
 
 /** Alles Gezeichnete über dem Kamerabild: Waffe, Feuer, Einschläge. */
@@ -70,6 +83,17 @@ export class Stage {
   private flameGoal = 0
   private handFlame: Sprite | null = null
   private flyFlame: Sprite | null = null
+  private bolts = new Bolts()
+  private shields = new Shields()
+  private iceHand = new IceShard()
+  private iceFly = new IceShard()
+  private cages = [new IceCage(), new IceCage()]
+  private hand: AttackId | null = null
+  private thrown: Thrown | null = null
+  private grenadeHand: Grenade
+  private grenadeFly: Grenade
+  private handUp = 0
+  private zapAt = 0
   private shells = {} as Record<GunId, { geo: THREE.BufferGeometry; mat: THREE.Material }>
   private turn = new THREE.Matrix4()
   private bang = 0
@@ -91,14 +115,15 @@ export class Stage {
   /** progress: 0..1, Modelle und Effekte laden */
   static async create(canvas: HTMLCanvasElement, progress: (f: number) => void): Promise<Stage> {
     const books = new Flipbooks()
-    const [models] = await Promise.all([loadModels(progress), books.load()])
-    return new Stage(canvas, models, books)
+    const [models, grenade, other] = await Promise.all([loadModels(progress), loadGrenade(), loadGrenade(), books.load()])
+    return new Stage(canvas, models, books, [grenade, other])
   }
 
   private constructor(
     canvas: HTMLCanvasElement,
     models: Record<GunId, WeaponModel>,
     private books: Flipbooks,
+    grenades: [Grenade, Grenade],
   ) {
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' })
     this.renderer.setClearColor(0, 0)
@@ -116,7 +141,12 @@ export class Stage {
     const atlas = createAtlas()
     this.glow = new Particles(260, true, atlas)
     this.smoke = new Particles(120, false, atlas)
-    this.scene.add(this.smoke.mesh, this.glow.mesh, this.orb.group, this.flyOrb.group, books.group)
+    this.scene.add(this.smoke.mesh, this.glow.mesh, this.orb.group, this.flyOrb.group, books.group, this.bolts.group, this.shields.group, this.iceHand.group, this.iceFly.group)
+    ;[this.grenadeHand, this.grenadeFly] = grenades
+    for (const g of grenades) g.root.visible = false
+    if (this.grenadeFly.lever) this.grenadeFly.lever.visible = false
+    if (this.grenadeFly.pin) this.grenadeFly.pin.visible = false
+    this.scene.add(this.grenadeHand.root, this.grenadeFly.root, ...this.cages.map((c) => c.group))
 
     for (const [id, s] of Object.entries(SHELLS) as [GunId, (typeof SHELLS)[GunId]][]) {
       const geo = new THREE.LatheGeometry(s.profile.map(([r, y]) => new THREE.Vector2(r / 1000, (y - s.profile[4][1] / 2) / 1000)), 16)
@@ -147,6 +177,10 @@ export class Stage {
   warmUp(): void {
     this.view.showAll(true)
     this.orb.group.visible = this.flyOrb.group.visible = true
+    const extra = [this.iceHand.group, this.grenadeHand.root, this.grenadeFly.root, ...this.cages.map((c) => c.group)]
+    for (const g of extra) g.visible = true
+    this.bolts.showAll(true)
+    this.shields.showAll(true)
     for (const c of [...this.casings, ...this.tracers]) c.mesh.visible = true
     this.casings[1].mesh.material = this.shells.shotgun.mat
     this.books.warmUp(this.renderer)
@@ -156,6 +190,9 @@ export class Stage {
     this.renderer.render(this.scene, this.camera)
     for (const c of [...this.casings, ...this.tracers]) c.mesh.visible = false
     this.orb.group.visible = this.flyOrb.group.visible = false
+    for (const g of extra) g.visible = false
+    this.bolts.showAll(false)
+    this.shields.showAll(false)
     this.books.clear()
     this.view.showAll(false)
   }
@@ -195,11 +232,13 @@ export class Stage {
   select(id: WeaponId): void {
     this.view.select(id)
     this.fireOn = id === 'fireball'
+    this.hand = isGun(id) ? null : id
+    this.handUp = 0
   }
 
   /** impacts: Bildpunkte der Kugeln, hit = trifft eine Person */
   shot(id: WeaponId, impacts: { p: Point; hit: boolean; distance: number }[], scoped: boolean): void {
-    if (id === 'fireball') return
+    if (!isGun(id)) return
     const f = FLASH[id]
     const m = this.view.muzzleWorld(this.tmp).clone()
     this.view.shot(scoped)
@@ -249,17 +288,142 @@ export class Stage {
   private orbHeat = 1
 
   throwFireball(distance: number, seconds: number, charge: number): void {
-    this.flight = { from: this.orb.group.position.clone(), depth: Math.max(3, distance), t: 0, duration: seconds, charge }
+    this.flight = { from: this.orb.group.position.clone(), depth: Math.max(3, distance), t: 0, duration: seconds, charge, ice: false }
   }
 
-  cancelFireball(): void {
-    this.flight = null
+  throwIce(distance: number, seconds: number): void {
+    this.handUp = -0.6
+    this.flight = { from: ORB_HOME.clone(), depth: Math.max(3, distance), t: 0, duration: seconds, charge: 1, ice: true }
   }
 
-  explode(distance: number, hit: boolean): void {
+  /** Alles, was noch fliegt, verschwindet */
+  cancelThrows(): void {
     this.flight = null
-    const s = this.size(0.55, Math.max(2.2, distance)) * (hit ? 1 : 0.85)
+    this.thrown = null
+    this.grenadeFly.root.visible = false
+  }
+
+  /** Granate landet ungefähr in distance Metern unter dem Fadenkreuz */
+  throwGrenade(distance: number): void {
+    this.handUp = -0.6
+    const at = new THREE.Vector3(0.12, -0.16, -0.6)
+    const floor = -1.35
+    const t = 0.55 + distance * 0.042
+    // Kommt etwas früher auf und rutscht den Rest
+    const reach = distance * 0.9
+    this.thrown = {
+      at,
+      floor,
+      age: 0,
+      v: new THREE.Vector3(-at.x / t, (floor - at.y + 0.5 * GRAVITY * t * t) / t, (-reach - at.z) / t),
+      spin: new THREE.Vector3(-9 - Math.random() * 5, spread(3), spread(4)),
+    }
+    this.view.jolt(0.35)
+  }
+
+  /** Wo die Granate gerade liegt: Bildpunkt und Entfernung. Dreht man sich weg, wandert sie aus dem Bild. */
+  get grenade(): { p: Point; distance: number } | null {
+    const g = this.thrown
+    if (!g) return null
+    // Hinter einem: weit neben dem Bild
+    if (g.at.z > -0.4) return { p: { x: 9, y: 0 }, distance: 1 }
+    return { p: { x: g.at.x / (-g.at.z * REAL), y: -g.at.y / (-g.at.z * REAL) }, distance: -g.at.z }
+  }
+
+  /** Blitz aus der Hand zur ersten Person und weiter zur nächsten. Ohne Ziel verpufft er. */
+  lightning(targets: { p: Point; distance: number }[]): void {
+    this.handUp = -0.5
+    this.view.jolt(0.9)
+    let from = ORB_HOME.clone().add(new THREE.Vector3(0, 0.03, 0))
+    const list = targets.length ? targets : [{ p: { x: spread(0.03), y: spread(0.03) }, distance: 12 }]
+    list.forEach((t, i) => {
+      const to = this.world(t.p, FX_DEPTH)
+      const w = Math.max(this.size(0.55, t.distance), 26 * this.perPx(FX_DEPTH))
+      const delay = i * 0.07
+      this.bolts.strike({ a: from, b: to, width: w, life: 0.5, delay, world: i > 0 })
+      this.bolts.strike({ a: from, b: to, width: w * 0.55, life: 0.34, delay, rough: 0.2, world: i > 0 })
+      // Seitenäste, die ins Leere gehen
+      for (let k = 0; k < (i ? 1 : 3); k++) {
+        const start = from.clone().lerp(to, 0.25 + Math.random() * 0.5)
+        const end = start.clone().add(new THREE.Vector3(spread(w * 1.7), spread(w * 1.5), 0))
+        this.bolts.strike({ a: start, b: end, width: w * 0.35, life: 0.24, delay: delay + 0.02, rough: 0.22, world: true })
+      }
+      this.glow.add({ tex: Tex.Glow, x: to.x, y: to.y, z: to.z, delay, life: 0.4, size: w * 3, color: [0.42, 0.56, 1], colorEnd: [0.12, 0.18, 0.6], alpha: targets.length ? 0.55 : 0.25, world: true })
+      if (targets.length) {
+        for (let k = 0; k < 16; k++) {
+          const a = Math.random() * 6.28
+          const v = w * (2 + Math.random() * 6)
+          this.glow.add({ tex: k % 2 ? Tex.Spark : Tex.Glow, x: to.x, y: to.y, z: to.z + 0.1, vx: Math.cos(a) * v, vy: Math.sin(a) * v, rot: a, drag: 3, lift: -w * 7, delay, life: 0.2 + Math.random() * 0.45, size: w * (k % 2 ? 0.5 : 0.07), color: [0.8, 0.88, 1], colorEnd: [0.2, 0.32, 1], alpha: 1, world: true })
+        }
+        this.books.play({ sheet: 'rauch', at: to.clone(), size: w * 2.6, life: 1, alpha: 0.4, grow: 0.7, rot: Math.random() * 6, tint: this.ambientTint(0.75), world: true, v: new THREE.Vector3(0, w * 0.7, 0) })
+      }
+      from = to
+    })
+    this.muzzleLight.position.set(0.05, -0.05, -0.5)
+    this.muzzleLight.color.set(0x8fb0ff)
+    this.muzzleLight.intensity = 1.6
+  }
+
+  /** Eis zerspringt */
+  shatter(distance: number, hit: boolean): void {
+    this.flight = null
+    const s = this.size(0.4, Math.max(2, distance))
     const at = this.world({ x: 0, y: 0 }, FX_DEPTH)
+    this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z, life: 0.35, size: s * 4, color: [0.55, 0.8, 1], colorEnd: [0.2, 0.4, 0.7], alpha: 0.4, world: true })
+    for (let i = 0; i < 3; i++) {
+      this.books.play({ sheet: 'rauch', at: at.clone().add(new THREE.Vector3(spread(s * 0.6), spread(s * 0.5), -0.02 * i)), size: s * (hit ? 4.2 : 3), life: 1.1 + i * 0.25, alpha: 0.6, grow: 0.7, rot: Math.random() * 6, tint: this.coldTint(), world: true, v: new THREE.Vector3(spread(s * 0.5), -s * 0.35, 0) })
+    }
+    for (let i = 0; i < 34; i++) {
+      const a = Math.random() * 6.28
+      const v = s * (1.5 + Math.random() * 6)
+      const g = 0.72 + Math.random() * 0.28
+      this.smoke.add({ tex: Tex.Chip, x: at.x, y: at.y, z: at.z + 0.1, vx: Math.cos(a) * v, vy: Math.sin(a) * v + s * 1.5, drag: 1.4, lift: -s * 11, life: 0.45 + Math.random() * 0.6, size: s * (0.05 + Math.random() * 0.16), spin: spread(18), color: [g * 0.8, g * 0.93, g], alpha: 0.85, world: true })
+    }
+  }
+
+  /** Kristalle an einer eingefrorenen Person, jedes Bild aufrufen */
+  iceOn(i: number, b: PersonBox): void {
+    const c = this.cages[i]
+    if (!c) return
+    c.goal = 1
+    c.place(this.world({ x: b.x, y: b.y }, FX_DEPTH), b.w * this.unitPx * this.perPx(FX_DEPTH), b.h * this.unitPx * this.perPx(FX_DEPTH))
+    if (Math.random() < 0.09) {
+      const w = b.w * this.unitPx * this.perPx(FX_DEPTH)
+      const at = this.world({ x: b.x + b.w * Math.random(), y: b.y + b.h * (0.3 + Math.random() * 0.6) }, FX_DEPTH)
+      this.books.play({ sheet: 'rauch', at, size: w * 1.3, life: 1.3, alpha: 0.28, grow: 0.6, rot: Math.random() * 6, tint: this.coldTint(), world: true, v: new THREE.Vector3(0, -w * 0.25, 0) })
+    }
+  }
+
+  /** Schild vor einer Person, jedes Bild aufrufen */
+  shieldOn(i: number, b: PersonBox): void {
+    const k = this.unitPx * this.perPx(FX_DEPTH)
+    this.shields.before(i, this.world({ x: b.x + b.w / 2, y: b.y + b.h * 0.48 }, FX_DEPTH).setZ(-FX_DEPTH + 0.2), Math.max(b.w * 1.55, b.h * 0.5) * k, b.h * 0.74 * k)
+  }
+
+  shieldUp(): void {
+    this.shields.fresh()
+  }
+
+  /** Eigener Schild fängt etwas ab */
+  shieldHit(broken: boolean): void {
+    this.shields.hit()
+    this.view.jolt(broken ? 1.8 : 0.9)
+    if (!broken) return
+    for (let i = 0; i < 40; i++) {
+      const g = 0.75 + Math.random() * 0.25
+      const x = spread(0.55)
+      const y = spread(0.4)
+      this.smoke.add({ tex: Tex.Chip, x, y, z: -PANE_DEPTH + 0.05, vx: x * 1.6 + spread(0.4), vy: y + 0.5 + Math.random() * 0.4, vz: 0.3 + Math.random() * 0.5, lift: -4.5, drag: 0.4, life: 0.6 + Math.random() * 0.4, size: 0.015 + Math.random() * 0.055, spin: spread(12), color: [g * 0.9, g * 0.97, g], alpha: 0.6 })
+    }
+  }
+
+  /** Wo und wie weit weg es knallt */
+  explode(distance: number, hit: boolean, p: Point = { x: 0, y: 0 }): void {
+    this.flight = null
+    this.thrown = null
+    this.grenadeFly.root.visible = false
+    const s = this.size(0.55, Math.max(2.2, distance)) * (hit ? 1 : 0.85)
+    const at = this.world(p, FX_DEPTH)
     const near = Math.min(1, 4 / Math.max(2, distance))
     this.view.jolt(1 + near * 2.4)
     this.bang = 0.5 + near
@@ -319,7 +483,7 @@ export class Stage {
   }
 
   /** turn: Drehung des Handys seit dem letzten Bild (hoch, links, rollen) */
-  update(dt: number, s: { reload: number; empty: boolean; hidden: boolean; turn?: THREE.Vector3 }): void {
+  update(dt: number, s: { reload: number; empty: boolean; hidden: boolean; shield?: number; turn?: THREE.Vector3 }): void {
     const turn = s.turn ?? this.still
     this.light += (this.lightGoal - this.light) * Math.min(1, dt * 2)
     this.scene.environmentIntensity = this.light
@@ -331,6 +495,10 @@ export class Stage {
     this.hidden = s.hidden
     if (this.view.update(dt, s.reload, s.empty, turn) && this.view.current) this.eject(this.view.current)
     this.updateOrbs(dt)
+    this.updateHand(dt)
+    this.updateGrenade(dt, turn)
+    this.shields.update(dt, s.shield ?? 0, this.surround.luma * 1.4)
+    for (const c of this.cages) c.update(dt)
     // Was in der Welt steht, wandert gegen die Drehung des Handys
     let world: THREE.Matrix4 | null = null
     if (turn.lengthSq() > 1e-9) {
@@ -344,6 +512,7 @@ export class Stage {
       this.flames.forEach((f) => this.books.stop(f))
       this.flames = []
     }
+    this.bolts.update(dt, world)
     this.books.update(dt, world)
     this.glow.update(dt, world)
     this.smoke.update(dt, world)
@@ -394,7 +563,9 @@ export class Stage {
     this.fireLight.position.copy(o.position)
     if (this.bang > 0.1) this.fireLight.position.set(0, 0.05, -1)
 
-    const f = this.flight
+    this.iceFly.group.visible = false
+    if (this.flight?.ice) this.flyIce(this.flight, dt)
+    const f = this.flight?.ice ? null : this.flight
     const g = this.flyOrb.group
     g.visible = !!f
     if (!f) {
@@ -415,6 +586,118 @@ export class Stage {
     if (Math.random() < dt * 16) {
       this.books.play({ sheet: 'rauch', at: g.position.clone().add(new THREE.Vector3(0, 0, r)), size: r * 3.4, life: 0.9, alpha: 0.35, grow: 0.8, rot: Math.random() * 6, tint: [0.2, 0.19, 0.18], world: true })
     }
+  }
+
+  private flyIce(f: Flight, dt: number): void {
+    const g = this.iceFly.group
+    f.t = Math.min(1, f.t + dt / f.duration)
+    const z = f.from.z - (f.depth - 0.5) * f.t
+    const away = Math.pow(1 - f.t, 2)
+    g.position.set((f.from.x * away * -z) / 0.5, (f.from.y * away * -z) / 0.5, z)
+    g.visible = true
+    g.scale.setScalar(0.2 + f.t * 0.25)
+    // Spitze voraus, dreht sich um die eigene Achse
+    g.rotation.set(-1.35, f.t * 9, 0, 'XYZ')
+    for (let i = 0; i < 2; i++) {
+      this.glow.add({ tex: Tex.Glow, x: g.position.x + spread(0.05), y: g.position.y + spread(0.05), z: z + 0.1, vy: -0.1, life: 0.3 + Math.random() * 0.3, size: 0.02 + f.t * 0.05, color: [0.7, 0.88, 1], colorEnd: [0.2, 0.4, 0.8], alpha: 0.7, world: true })
+    }
+    if (Math.random() < dt * 30) this.books.play({ sheet: 'rauch', at: g.position.clone(), size: 0.16 + f.t * 0.5, life: 0.6, alpha: 0.32, grow: 0.8, rot: Math.random() * 6, tint: this.coldTint(), world: true })
+  }
+
+  /** Was man bei Blitz, Eis und Granate in der Hand hat */
+  private updateHand(dt: number): void {
+    this.handUp = Math.min(1, this.handUp + dt * 4.2)
+    const k = this.hidden ? 0 : Math.max(0, this.handUp)
+    const up = 1 - Math.pow(1 - k, 3)
+    const t = performance.now() / 1000
+    const x = ORB_HOME.x + Math.sin(t * 1.3) * 0.0015
+    const y = ORB_HOME.y - (1 - up) * 0.16 + Math.sin(t * 2) * 0.002
+
+    const ice = this.iceHand.group
+    ice.visible = this.hand === 'ice' && k > 0
+    if (ice.visible) {
+      ice.position.set(x + 0.01, y + 0.012, ORB_HOME.z)
+      ice.scale.setScalar(0.125)
+      ice.rotation.set(-0.75, 0.5 + Math.sin(t * 0.7) * 0.3, 0.12)
+      if (Math.random() < dt * 5) this.books.play({ sheet: 'rauch', at: new THREE.Vector3(x + spread(0.02), y, ORB_HOME.z + 0.03), size: 0.09, life: 1.1, alpha: 0.26, grow: 0.8, rot: Math.random() * 6, tint: this.coldTint(), v: new THREE.Vector3(spread(0.01), -0.035, 0) })
+    }
+
+    const g = this.grenadeHand
+    g.root.visible = this.hand === 'grenade' && k > 0
+    if (g.root.visible) {
+      // Aufziehen: Arm geht zurück, Splint ist raus
+      const c = this.orbLevel
+      if (g.pin) g.pin.visible = !this.pinOut
+      g.root.position.set(x + 0.018 + c * 0.03, y - 0.004 + c * 0.028, ORB_HOME.z + 0.1 + c * 0.07)
+      g.root.rotation.set(0.22 + c * 0.35, -0.85 + Math.sin(t * 0.8) * 0.04, -0.2 - c * 0.3)
+      g.root.scale.setScalar(1)
+    }
+
+    if (this.hand === 'lightning' && k > 0) {
+      const at = new THREE.Vector3(x, y + 0.02, ORB_HOME.z)
+      this.fireLight.color.set(0x7c9cff)
+      this.fireLight.position.copy(at)
+      this.fireLight.intensity = 0.35 * up * (0.8 + Math.random() * 0.4)
+      this.zapAt -= dt
+      if (this.zapAt <= 0) {
+        this.zapAt = 0.05 + Math.random() * 0.07
+        const end = () => at.clone().add(new THREE.Vector3(spread(0.045), spread(0.035), spread(0.02)))
+        this.bolts.strike({ a: end(), b: end(), width: 0.014, life: 0.16, rough: 0.28 })
+      }
+      this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z, life: 0.05, size: 0.1 + Math.random() * 0.02, color: [0.32, 0.45, 1], alpha: 0.35 * up })
+      this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z, life: 0.05, size: 0.03, color: [0.8, 0.88, 1], alpha: 0.6 * up })
+    } else if (this.hand !== 'lightning') this.fireLight.color.set(0xff7a2a)
+    if (this.hand !== 'lightning') this.muzzleLight.color.set(0xffb066)
+  }
+
+  /** Splint gezogen? */
+  pinOut = false
+
+  private updateGrenade(dt: number, turn: THREE.Vector3): void {
+    const g = this.thrown
+    const root = this.grenadeFly.root
+    root.visible = false
+    if (!g) return
+    g.age += dt
+    if (turn.lengthSq() > 1e-9) {
+      this.turn.makeRotationFromEuler(new THREE.Euler(-turn.x, -turn.y, -turn.z))
+      g.at.applyMatrix4(this.turn)
+      g.v.applyMatrix4(this.turn)
+    }
+    g.v.y -= GRAVITY * dt
+    g.at.addScaledVector(g.v, dt)
+    if (g.at.y < g.floor && g.v.y < 0) {
+      g.at.y = g.floor
+      if (g.v.y < -0.9) {
+        this.onClink?.()
+        g.v.y *= -0.34
+        g.v.x *= 0.45
+        g.v.z *= 0.45
+        g.spin.multiplyScalar(0.6)
+      } else g.v.y = 0
+      g.v.x *= Math.exp(-dt * 3.2)
+      g.v.z *= Math.exp(-dt * 3.2)
+      g.spin.multiplyScalar(Math.exp(-dt * 2.4))
+    }
+    if (g.at.z > -0.4) return
+    const k = (this.unitPx * this.perPx(1)) / REAL
+    root.visible = !this.hidden
+    root.position.set(g.at.x * k, g.at.y * k, g.at.z)
+    // Etwas größer als echt, sonst sieht man sie auf dem Handy nicht
+    root.scale.setScalar(k * (1 + Math.min(2.2, -g.at.z * 0.24)))
+    root.rotation.x += g.spin.x * dt
+    root.rotation.y += g.spin.y * dt
+    root.rotation.z += g.spin.z * dt
+    // Qualmt nur im Flug, am Boden soll man sie sehen
+    if (g.v.lengthSq() > 4 && Math.random() < dt * 22) this.books.play({ sheet: 'rauch', at: root.position.clone(), size: 0.1 * k * (1 - g.at.z * 0.12), life: 0.7, alpha: 0.3, grow: 1, rot: Math.random() * 6, tint: this.ambientTint(0.9), world: true, v: new THREE.Vector3(0, 0.12, 0) })
+  }
+
+  /** Granate schlägt auf */
+  onClink: (() => void) | null = null
+
+  private coldTint(): [number, number, number] {
+    const [r, g, b] = this.ambientTint(1.1)
+    return [r * 0.82, g * 0.95, Math.min(1, b * 1.12)]
   }
 
   /** Lodernde Flamme um einen Feuerball */

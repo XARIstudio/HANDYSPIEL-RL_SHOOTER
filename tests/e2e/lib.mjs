@@ -1,22 +1,23 @@
 // Gemeinsames für die Tests mit mehreren Browserfenstern: echte Verbindung über einen
 // eigenen Vermittlungsdienst auf diesem Rechner, erfundene Personen statt Kamera.
 // Braucht ein installiertes Playwright.
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PeerServer } from 'peer'
+import { encode } from 'uqr'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 // Nie endlos hängen
 setTimeout(() => (console.log('Abbruch: zu lange'), process.exit(1)), 150_000).unref()
 const shots = process.env.SHOTS
-// Eigene Ports, damit beide Tests gleichzeitig laufen können
-const second = process.argv[1].endsWith('group.mjs')
-const PEER = second ? 9124 : 9123
+// Eigene Ports, damit alle Tests gleichzeitig laufen können
+const nr = Math.max(0, ['duel.mjs', 'group.mjs', 'flag.mjs'].findIndex((f) => process.argv[1].endsWith(f)))
+const PEER = 9123 + nr
 // E2E_ECHT=1: über den echten öffentlichen Dienst verbinden
 const real = process.env.E2E_ECHT === '1'
-const WEB = (real ? 5312 : 5311) + (second ? 2 : 0)
+const WEB = (real ? 5312 : 5311) + nr * 2
 if (!real) process.env.VITE_PEER = `localhost:${PEER}`
 const { build, preview } = await import('vite')
 
@@ -26,8 +27,9 @@ await build({ logLevel: 'error', build: { outDir, emptyOutDir: true } })
 const web = await preview({ logLevel: 'error', build: { outDir }, preview: { port: WEB, strictPort: true } })
 export const URL = `http://localhost:${WEB}/HANDYSPIEL-RL_SHOOTER/?debug=1`
 
+const film = nr === 2 ? await flagFilm(join(outDir, 'flagge.y4m')) : null
 const browser = await chromium.launch({
-  args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'],
+  args: [...(film ? [`--use-file-for-fake-video-capture=${film}`] : []), '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'],
 })
 let failed = false
 export const step = (t) => console.log(`${((performance.now() - t0) / 1000).toFixed(1).padStart(5)} s  ${t}`)
@@ -86,4 +88,21 @@ export async function play(story) {
   await rm(outDir, { recursive: true, force: true })
   console.log(failed ? 'NICHT bestanden' : 'Bestanden')
   process.exit(failed ? 1 : 0)
+}
+
+/** Film für die falsche Kamera: Flagge von Team A hängt etwas schief an einer Wand */
+async function flagFilm(path) {
+  const { data, size } = encode('RLS-FLAGGE-A', { border: 2, ecc: 'H', minVersion: 2 })
+  const [w, h, px] = [1280, 720, 7]
+  const luma = Buffer.alloc(w * h, 120)
+  const [c, s] = [Math.cos(0.12), Math.sin(0.12)]
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const u = (c * (x - w / 2) + s * (y - h / 2)) / px + size / 2
+      const v = (c * (y - h / 2) - s * (x - w / 2)) / px + size / 2
+      if (u >= 0 && v >= 0 && u < size && v < size) luma[y * w + x] = data[Math.floor(v)][Math.floor(u)] ? 40 : 220
+    }
+  const frame = Buffer.concat([Buffer.from('FRAME\n'), luma, Buffer.alloc((w * h) / 2, 128)])
+  await writeFile(path, Buffer.concat([Buffer.from(`YUV4MPEG2 W${w} H${h} F30:1 Ip A1:1 C420jpeg\n`), frame, frame]))
+  return path
 }

@@ -129,10 +129,10 @@ describe('Runde', () => {
 
   it('Feuerball: Vorwarnung, dann Brand, Abschuss zählt für den Werfer', () => {
     startRound()
-    a.warn(BEN, 600)
+    a.warn(BEN, 600, 'fireball')
     a.strike(BEN, 'fireball', 'body', 88)
     run(200)
-    expect(log.b).toContainEqual({ type: 'incoming', ms: 600 })
+    expect(log.b).toContainEqual({ type: 'incoming', ms: 600, weapon: 'fireball' })
     expect(b.life.hp).toBe(12)
     run(3100)
     expect(b.life.alive).toBe(false)

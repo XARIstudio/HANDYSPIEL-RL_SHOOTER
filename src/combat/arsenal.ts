@@ -1,4 +1,4 @@
-import { SWITCH_MS, WEAPONS, WEAPON_ORDER, type WeaponId, type WeaponSpec } from './weapons'
+import { isGun, RETURN_MS, SWITCH_MS, WEAPONS, WEAPON_ORDER, type GunId, type WeaponId, type WeaponSpec } from './weapons'
 
 export type ArsenalEvent =
   | { type: 'shot'; weapon: WeaponId; spreadDeg: number }
@@ -7,9 +7,10 @@ export type ArsenalEvent =
   | { type: 'reloadEnd'; weapon: WeaponId }
   | { type: 'reloadCancel'; weapon: WeaponId }
   | { type: 'switch'; weapon: WeaponId }
-  | { type: 'chargeStart' }
+  | { type: 'chargeStart'; weapon: WeaponId }
   | { type: 'chargeCancel' }
-  | { type: 'throw'; charge: number }
+  | { type: 'throw'; weapon: WeaponId; charge: number }
+  | { type: 'shield' }
 
 interface Slot {
   ammo: number
@@ -33,6 +34,9 @@ export class Arsenal {
   private drawnAt = 0
   private reloadUntil: number | null = null
   private chargeFrom: number | null = null
+  private lastGun: GunId = 'pistol'
+  private returnAt: number | null = null
+  private frozenUntil = 0
 
   constructor() {
     for (const id of WEAPON_ORDER) this.slots.set(id, { ammo: WEAPONS[id].magazine ?? 0, readyAt: 0 })
@@ -57,9 +61,9 @@ export class Arsenal {
   }
 
   chargeLevel(now: number): number {
-    const f = this.spec.fireball
-    if (this.chargeFrom === null || !f) return 0
-    return clamp01((now - this.chargeFrom) / f.chargeMs)
+    const c = this.spec.cast
+    if (this.chargeFrom === null || !c?.chargeMs) return 0
+    return clamp01((now - this.chargeFrom) / c.chargeMs)
   }
 
   get charging(): boolean {
@@ -88,34 +92,63 @@ export class Arsenal {
   release(now: number): void {
     if (!this.trigger) return
     this.trigger = false
-    const f = this.spec.fireball
-    if (f && this.chargeFrom !== null) {
+    const c = this.spec.cast
+    if (c && this.chargeFrom !== null) {
       const held = now - this.chargeFrom
       const charge = this.chargeLevel(now)
       this.chargeFrom = null
-      if (held < f.minChargeMs) {
-        this.events.push({ type: 'chargeCancel' })
-      } else {
-        this.slot().readyAt = now + this.spec.intervalMs
-        this.events.push({ type: 'throw', charge })
-      }
+      if (held < c.minChargeMs) this.events.push({ type: 'chargeCancel' })
+      else this.cast(charge, now)
     }
   }
 
+  private cast(charge: number, now: number): void {
+    this.slot().readyAt = now + this.spec.intervalMs
+    this.returnAt = now + RETURN_MS
+    this.events.push({ type: 'throw', weapon: this.current, charge })
+  }
+
+  /** Schild geht sofort beim Antippen, auch mit eingefrorener Waffe */
+  raiseShield(now: number): boolean {
+    const s = this.slot('shield')
+    if (now < s.readyAt) return false
+    s.readyAt = now + WEAPONS.shield.intervalMs
+    this.events.push({ type: 'shield' })
+    return true
+  }
+
+  /** Waffe klemmt bis dahin */
+  freeze(until: number): void {
+    this.pause()
+    this.frozenUntil = until
+  }
+
+  frozen(now: number): boolean {
+    return now < this.frozenUntil
+  }
+
   select(id: WeaponId, now: number): void {
+    if (this.slot(id).readyAt > now && !isGun(id)) {
+      // Lädt noch auf: Waffe in der Hand behalten
+      if (id !== this.current) this.events.push({ type: 'dry', weapon: id })
+      return
+    }
+    if (id === 'shield') return void this.raiseShield(now)
+    this.returnAt = null
     if (id === this.current) return
     this.abort()
     this.trigger = false
     this.zoomed = false
     this.bloom = 0
     this.current = id
+    if (isGun(id)) this.lastGun = id
     this.drawnAt = now + SWITCH_MS
     this.events.push({ type: 'switch', weapon: id })
   }
 
   reload(now: number): void {
     const s = this.spec
-    if (s.magazine === null || this.reloading || this.ammo() >= s.magazine) return
+    if (s.magazine === null || this.reloading || this.frozen(now) || this.ammo() >= s.magazine) return
     this.zoomed = false
     this.reloadUntil = Math.max(now, this.drawnAt) + s.reloadMs
     this.events.push({ type: 'reloadStart', weapon: this.current, ms: s.reloadMs })
@@ -136,6 +169,7 @@ export class Arsenal {
   refill(): void {
     this.pause()
     this.bloom = 0
+    this.frozenUntil = 0
     for (const [id, s] of this.slots) {
       s.ammo = WEAPONS[id].magazine ?? 0
       s.readyAt = 0
@@ -145,6 +179,8 @@ export class Arsenal {
   tick(now: number): void {
     const dt = Math.max(0, now - this.lastTick)
     this.lastTick = now
+    if (this.returnAt !== null && now >= this.returnAt) this.select(this.lastGun, now)
+    if (this.frozen(now)) return
     const s = this.spec
     const slot = this.slot()
 
@@ -164,11 +200,12 @@ export class Arsenal {
     }
     if (!this.trigger || this.reloading || now < this.drawnAt) return
 
-    if (s.fireball) {
+    if (s.cast) {
       if (this.chargeFrom === null && now >= slot.readyAt && !this.firedThisPress) {
         this.firedThisPress = true
+        if (!s.cast.chargeMs) return this.cast(1, now)
         this.chargeFrom = now
-        this.events.push({ type: 'chargeStart' })
+        this.events.push({ type: 'chargeStart', weapon: s.id })
       }
       return
     }

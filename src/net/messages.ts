@@ -3,12 +3,14 @@ import { WEAPONS, type WeaponId } from '../combat/weapons'
 import { readLook, type Look } from '../detect/look'
 
 /** Ändert sich das Format, hochzählen: Alte und neue Seiten spielen dann nicht zusammen. */
-export const PROTOCOL = 2
+export const PROTOCOL = 3
 
 export type Phase = 'lobby' | 'countdown' | 'running' | 'results'
 
-/** ffa = jeder gegen jeden */
-export type Mode = 'ffa' | 'teams'
+/** ffa = jeder gegen jeden, ctf = zwei Teams holen sich gegenseitig die Flagge */
+export type Mode = 'ffa' | 'teams' | 'ctf'
+
+export const hasTeams = (m: Mode): boolean => m !== 'ffa'
 
 export interface PlayerInfo {
   id: string
@@ -24,6 +26,8 @@ export interface PlayerInfo {
   deaths: number
   shots: number
   hits: number
+  /** Flaggen ins eigene Lager gebracht */
+  caps: number
 }
 
 export interface Snapshot {
@@ -36,6 +40,10 @@ export interface Snapshot {
   paused: boolean
   /** Abschüsse je Team, auch von Leuten, die schon weg sind */
   teams: [number, number]
+  /** Eroberte Flaggen je Team */
+  caps: [number, number]
+  /** Wer die Flagge von Team A bzw. B gerade trägt, null = sie ist zu Hause */
+  flags: [string | null, string | null]
   players: PlayerInfo[]
 }
 
@@ -49,9 +57,11 @@ export type Message =
   | { t: 'look'; id: string; look: Look }
   | { t: 'snap'; s: Snapshot }
   | { t: 'ready'; id: string; ready: boolean }
-  | { t: 'beat'; id: string; hp: number; alive: boolean; safe: boolean; shots: number; hits: number; round: number }
+  | { t: 'beat'; id: string; hp: number; alive: boolean; safe: boolean; shield: boolean; frozen: boolean; shots: number; hits: number; round: number }
   | { t: 'hit'; to: string; id: string; by: string; weapon: WeaponId; zone: Zone; damage: number }
-  | { t: 'incoming'; to: string; ms: number }
+  | { t: 'incoming'; to: string; ms: number; weapon: WeaponId }
+  /** Spieler id hat die Flagge von team vor der Kamera */
+  | { t: 'flag'; id: string; team: number; round: number }
   | { t: 'death'; to: string; id: string; by: string; victim: string; weapon: WeaponId; round: number }
   | { t: 'leave'; id: string }
 
@@ -88,7 +98,7 @@ export function readMessage(raw: unknown): Message | null {
       const hits = num(m.hits, 0, 1e5)
       const round = num(m.round, 0, 1e5)
       if (!isId(m.id) || hp === null || shots === null || hits === null || round === null) return null
-      return { t: 'beat', id: m.id, hp, alive: m.alive === true, safe: m.safe === true, shots, hits, round }
+      return { t: 'beat', id: m.id, hp, alive: m.alive === true, safe: m.safe === true, shield: m.shield === true, frozen: m.frozen === true, shots, hits, round }
     }
     case 'hit': {
       const damage = num(m.damage, 0, 200)
@@ -97,7 +107,11 @@ export function readMessage(raw: unknown): Message | null {
     }
     case 'incoming': {
       const ms = num(m.ms, 0, 5000)
-      return isId(m.to) && ms !== null ? { t: 'incoming', to: m.to, ms } : null
+      return isId(m.to) && ms !== null && isWeapon(m.weapon) ? { t: 'incoming', to: m.to, ms, weapon: m.weapon } : null
+    }
+    case 'flag': {
+      const round = num(m.round, 0, 1e5)
+      return isId(m.id) && (m.team === 0 || m.team === 1) && round !== null ? { t: 'flag', id: m.id, team: m.team, round } : null
     }
     case 'death': {
       const round = num(m.round, 0, 1e5)
@@ -123,8 +137,10 @@ function readSnapshot(raw: unknown): Snapshot | null {
   for (const p of s.players.slice(0, 12) as Record<string, unknown>[]) {
     if (typeof p !== 'object' || p === null || !isId(p.id)) return null
     const n = (v: unknown) => num(v, 0, 1e5) ?? 0
-    players.push({ id: p.id, name: str(p.name), team: p.team === 1 ? 1 : 0, look: n(p.look), played: p.played === true, ready: p.ready === true, online: p.online === true, kills: n(p.kills), deaths: n(p.deaths), shots: n(p.shots), hits: n(p.hits) })
+    players.push({ id: p.id, name: str(p.name), team: p.team === 1 ? 1 : 0, look: n(p.look), played: p.played === true, ready: p.ready === true, online: p.online === true, kills: n(p.kills), deaths: n(p.deaths), shots: n(p.shots), hits: n(p.hits), caps: n(p.caps) })
   }
-  const kills = Array.isArray(s.teams) ? s.teams : []
-  return { phase: s.phase as Phase, mode: s.mode === 'teams' ? 'teams' : 'ffa', left, minutes, round, paused: s.paused === true, teams: [num(kills[0], 0, 1e5) ?? 0, num(kills[1], 0, 1e5) ?? 0], players }
+  const pair = (v: unknown): [number, number] => (Array.isArray(v) ? [num(v[0], 0, 1e5) ?? 0, num(v[1], 0, 1e5) ?? 0] : [0, 0])
+  const flags = Array.isArray(s.flags) ? s.flags : []
+  const holder = (v: unknown) => (isId(v) ? v : null)
+  return { phase: s.phase as Phase, mode: s.mode === 'teams' || s.mode === 'ctf' ? s.mode : 'ffa', left, minutes, round, paused: s.paused === true, teams: pair(s.teams), caps: pair(s.caps), flags: [holder(flags[0]), holder(flags[1])], players }
 }

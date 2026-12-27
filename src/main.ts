@@ -1,7 +1,9 @@
 import './ui/style.css'
 import { Sound, buzz } from './audio'
 import { Camera, inAppBrowser } from './camera'
+import { WEAPONS } from './combat/weapons'
 import { MediaPipeDetector } from './detect/mediapipe'
+import { FlagReader, StagedFlags } from './detect/flag'
 import { MockDetector, staged, still } from './detect/mock'
 import type { Detector } from './detect/types'
 import { Game } from './game'
@@ -9,11 +11,12 @@ import { install, installed, setupApp } from './install'
 import { Motion } from './motion'
 import { PeerTransport } from './net/peer'
 import { Session, type SessionEvent } from './net/session'
-import { cleanName } from './net/match'
+import { cleanName, WIN_CAPS } from './net/match'
 import { newCode } from './net/transport'
 import { Stage } from './render/stage'
-import { Training, Versus } from './rules'
+import { TEAMS, Training, Versus } from './rules'
 import { button, el } from './ui/dom'
+import { flagsView } from './ui/flags'
 import { RoomView, joinView, playerView, roomFromLink, scoreBoard, twinText } from './ui/room'
 import { ScanView } from './ui/scan'
 
@@ -68,8 +71,10 @@ function start(): void {
   right.append(
     button(invited ? '' : 'primary', 'Raum erstellen', () => begin({ kind: 'host' })),
     button('', invited ? 'Anderen Code eingeben' : 'Beitreten', () => show('dim', joinView((code) => begin({ kind: 'join', code }), start))),
-    button('', 'Solo testen', () => begin({ kind: 'solo' })),
   )
+  const pair = el('div', 'row')
+  pair.append(button('', 'Solo testen', () => begin({ kind: 'solo' })), button('', 'Flagge zeigen', () => flagsView(show, start)))
+  right.append(pair)
   if (!installed()) {
     right.append(
       button('', 'Als App installieren', async () => {
@@ -171,7 +176,7 @@ async function launch(): Promise<void> {
     fit()
     if (!game) {
       stage.warmUp()
-      game = new Game(camera, stage, detector, sound, motion, training, pause)
+      game = new Game(camera, stage, detector, sound, motion, params.get('mock') === 'test' ? new StagedFlags() : new FlagReader(), training, pause)
       app.insertBefore(game.debug.canvas, screen)
       app.insertBefore(game.hud.root, screen)
       app.insertBefore(game.debug.root, screen)
@@ -180,6 +185,7 @@ async function launch(): Promise<void> {
     game.hud.middle('')
     if (mode.kind === 'solo') {
       game.rules = training
+      game.onFlag = null
       play()
     } else openRoom()
   } catch (e) {
@@ -257,7 +263,7 @@ function openRoom(): void {
   // Code zufällig schon vergeben: einfach mit einem neuen nochmal
   const net = new PeerTransport(host, code, openRoom)
   const session = new Session(playerId(), net, undefined, myName())
-  const r = { session, view: new RoomView(session, code, { leave: leaveRoom, pick: pickPlayer }), trouble: null as string | null, timer: 0, beeped: 0 }
+  const r = { session, view: new RoomView(session, code, { leave: leaveRoom, pick: pickPlayer, flags: () => flagsView(show, showRoom) }), trouble: null as string | null, timer: 0, beeped: 0 }
   net.onTrouble = (t) => (r.trouble = t)
   room = r
   game.rules = new Versus(session)
@@ -368,7 +374,12 @@ function roomEvent(e: SessionEvent): void {
         // Nach dem Neuladen kommt man direkt hier an
         if (e.from !== 'countdown') play()
         game.newRound()
-        hud.say('Los!')
+        {
+          const s = room.session
+          game.onFlag = s.mode === 'ctf' ? sawFlag : null
+          if (s.mode === 'ctf' && s.self) hud.say(`Los! Holt die Flagge von Team ${TEAMS[1 - s.self.team]}`, 3000)
+          else hud.say('Los!')
+        }
         sound.play('go', 0.6, 0)
       } else {
         if (e.phase === 'results') sound.play('end', 0.6, 0)
@@ -403,8 +414,18 @@ function roomEvent(e: SessionEvent): void {
       hud.news(`${room.session.nameOf(e.by)} hat ${room.session.nameOf(e.victim)} erwischt`)
       break
     case 'incoming':
-      hud.say('Feuerball! Weg da!', Math.max(700, e.ms))
-      sound.play('whoosh', 0.9)
+      hud.say(`${WEAPONS[e.weapon].name}! Weg da!`, Math.max(700, e.ms))
+      sound.play(e.weapon === 'grenade' ? 'clink' : 'whoosh', 0.9)
+      break
+    case 'frozen':
+      hud.say('Eingefroren!', e.ms)
+      game.freeze(e.ms)
+      break
+    case 'blocked':
+      game.blocked(e.broken)
+      break
+    case 'flag':
+      flagNews(e, room.session)
       break
     case 'joined':
       room.trouble = null
@@ -418,6 +439,37 @@ function roomEvent(e: SessionEvent): void {
       roomOver(e.reason, room.session)
       break
   }
+}
+
+let flagHint = 0
+/** Die Kamera sieht eine Flagge */
+function sawFlag(team: number): void {
+  if (!room || !game) return
+  const s = room.session
+  if (s.touchFlag(team) !== 'taken' || performance.now() - flagHint < 3000) return
+  flagHint = performance.now()
+  game.hud.say(`${s.nameOf(s.flags[team]!)} hat sie schon`)
+}
+
+function flagNews(e: Extract<SessionEvent, { type: 'flag' }>, s: Session): void {
+  const me = s.self
+  if (!me || !game) return
+  const mine = e.who === s.me
+  const ours = e.team === me.team
+  const name = s.nameOf(e.who)
+  if (e.what === 'taken') {
+    // Wer sie gerade hat, steht dauerhaft oben
+    game.hud.say(mine ? 'Flagge geholt!' : ours ? 'Eure Flagge ist weg!' : `${name} hat ihre Flagge!`, 2200)
+    sound.play(ours ? 'flagLost' : 'flagTaken', 0.8, 0)
+  } else if (e.what === 'scored') {
+    const left = WIN_CAPS - s.caps[1 - e.team]
+    game.hud.announce(ours ? 'Punkt für die anderen' : 'Punkt für euch!', `${mine ? 'Du hast' : `${name} hat`} die Flagge gebracht${left > 0 ? `, noch ${left}` : ''}`, ours ? 1 : 3)
+    sound.play(ours ? 'flagLost' : 'flagScore', 0.9, 0)
+  } else {
+    game.hud.say(mine ? 'Flagge verloren' : ours ? 'Eure Flagge ist wieder da' : 'Ihre Flagge ist wieder bei ihnen', 2200)
+    sound.play(ours ? 'flagTaken' : 'flagLost', 0.5, 0)
+  }
+  buzz(mine ? [40, 40, 90] : 40)
 }
 
 function roomOver(reason: Extract<SessionEvent, { type: 'over' }>['reason'], s: Session): void {

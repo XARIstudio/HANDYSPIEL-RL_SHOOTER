@@ -20,7 +20,7 @@ while argv:
 import lib
 from shrink import shrink
 
-for n in names or ['pistol', 'rifle', 'shotgun', 'sniper']:
+for n in names or ['pistol', 'rifle', 'shotgun', 'sniper', 'grenade']:
     t = time.time()
     lib.reset()
     importlib.import_module(n).build()

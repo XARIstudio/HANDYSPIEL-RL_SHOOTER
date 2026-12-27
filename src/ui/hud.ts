@@ -1,8 +1,9 @@
 import type { Zone } from '../combat/hit'
-import { MAX_HEALTH, WEAPONS, WEAPON_ORDER, type WeaponId } from '../combat/weapons'
+import { ATTACK_ORDER, GUN_ORDER, isGun, MAX_HEALTH, WEAPONS, type AttackId, type WeaponId } from '../combat/weapons'
 import type { Status, TargetState } from '../rules'
 import { button, el } from './dom'
-import { FIRE_ICON, PAUSE_ICON, RELOAD_ICON, WEAPON_ICONS, ZOOM_ICON } from './icons'
+import { frostEdge } from './frost'
+import { FIRE_ICON, FLAG_ICON, PAUSE_ICON, RELOAD_ICON, WEAPON_ICONS, ZOOM_ICON } from './icons'
 
 export interface HudActions {
   press(): void
@@ -19,7 +20,10 @@ export interface HudState {
   reload: number
   charge: number
   charging: boolean
-  fireCooldown: number
+  /** Restliche Abklingzeit der Attacken, 1 = gerade benutzt */
+  wait: Record<AttackId, number>
+  /** Wurfweite der Granate in Metern, solange aufgezogen wird */
+  throwAt: number | null
   spreadPx: number
   aim: Zone | null
   distance: number | null
@@ -59,6 +63,8 @@ export class Hud {
   private last = new Map<string, unknown>()
   private noticeTimer = 0
   private feed = el('div', 'feed')
+  private flags = el('div', 'flagnotes')
+  private frost = el('div', 'frost')
 
   constructor(private act: HudActions) {
     const target = el('div', 'target')
@@ -72,13 +78,14 @@ export class Hud {
     score.append(k, this.rate)
 
     const bars = el('div', 'weapons')
-    for (const id of WEAPON_ORDER) {
+    const attacks = el('div', 'attacks')
+    for (const id of [...ATTACK_ORDER, ...GUN_ORDER]) {
       const b = el('button', 'slot', `${WEAPON_ICONS[id]}<span></span>`)
       b.type = 'button'
       b.setAttribute('aria-label', WEAPONS[id].name)
       b.addEventListener('pointerdown', (e) => (e.preventDefault(), act.select(id)))
       this.slots.set(id, { root: b, count: b.querySelector('span')! })
-      bars.append(b)
+      ;(isGun(id) ? bars : attacks).append(b)
     }
 
     this.fire = el('button', 'fire', FIRE_ICON)
@@ -100,7 +107,8 @@ export class Hud {
     const right = el('div', 'right')
     right.append(this.zoomBtn, this.reloadBtn, this.fire)
 
-    this.root.append(this.scope, this.wound, this.numbers, this.cross, this.marker, this.range, target, score, button('round pause', PAUSE_ICON, () => act.pause(), 'Pause'), this.notice, this.banner, this.clock, this.feed, this.center, ammo, bars, right)
+    this.root.append(this.scope, this.frost, this.wound, this.numbers, this.cross, this.marker, this.range, target, score, button('round pause', PAUSE_ICON, () => act.pause(), 'Pause'), this.notice, this.banner, this.clock, this.flags, this.feed, this.center, ammo, attacks, bars, right)
+    this.frost.append(frostEdge())
     // Kein Kontextmenü und keine Lupe beim langen Drücken
     this.root.addEventListener('contextmenu', (e) => e.preventDefault())
     this.root.addEventListener('touchstart', (e) => { if (!(e.target as Element).closest('.pause')) e.preventDefault() }, { passive: false })
@@ -112,23 +120,36 @@ export class Hud {
       this.root.dataset.weapon = w
     })
     for (const [id, x] of this.slots) {
-      this.set(`ammo-${id}`, id === 'fireball' ? (s.fireCooldown > 0 ? `${Math.ceil((s.fireCooldown * WEAPONS.fireball.intervalMs) / 1000)} s` : 'bereit') : String(s.ammo[id]), (v) => (x.count.textContent = v))
+      if (isGun(id)) {
+        this.set(`ammo-${id}`, String(s.ammo[id]), (v) => (x.count.textContent = v))
+        continue
+      }
+      const wait = s.wait[id]
+      this.set(`ammo-${id}`, wait > 0 ? String(Math.ceil((wait * WEAPONS[id].intervalMs) / 1000)) : '', (v) => {
+        x.count.textContent = v
+        x.root.classList.toggle('wait', v !== '')
+      })
+      this.set(`wait-${id}`, Math.round(wait * 60) / 60, (v) => x.root.style.setProperty('--w', `${v * 100}%`))
     }
     const mag = WEAPONS[s.weapon].magazine
     this.set('mag', mag === null ? '' : s.reload > 0 ? '––' : String(s.ammo[s.weapon]), (v) => (this.ammoNow.textContent = v))
     this.set('magMax', mag === null ? '' : `/ ${mag}`, (v) => (this.ammoMax.textContent = v))
     this.set('low', mag !== null && s.ammo[s.weapon] <= mag * 0.25, (v) => this.root.classList.toggle('low', v))
 
-    const ring = s.reload > 0 ? s.reload : s.charging ? s.charge : s.weapon === 'fireball' && s.fireCooldown > 0 ? 1 - s.fireCooldown : 0
+    const ring = s.reload > 0 ? s.reload : s.charging ? s.charge : 0
     this.set('ring', Math.round(ring * 100), (v) => this.ring.style.setProperty('--p', `${v}%`))
-    this.set('busy', s.reload > 0 || (s.weapon === 'fireball' && s.fireCooldown > 0), (v) => this.fire.classList.toggle('busy', v))
+    this.set('busy', s.reload > 0, (v) => this.fire.classList.toggle('busy', v))
 
     this.set('gap', Math.round(Math.min(130, s.spreadPx)), (v) => this.cross.style.setProperty('--gap', `${v + 5}px`))
     this.set('aim', s.target !== 'up' && s.aim ? s.target : (s.aim ?? ''), (v) => (this.cross.dataset.aim = v))
-    this.set('range', s.distance === null ? '' : `${s.label ? `${s.label}\n` : ''}${s.distance < 10 ? s.distance.toFixed(1).replace('.', ',') : Math.round(s.distance)} m`, (v) => (this.range.textContent = v))
+    this.set('aiming', s.throwAt !== null, (v) => this.root.classList.toggle('aiming', v))
+    this.set('range', s.throwAt !== null ? `Wurf ${Math.round(s.throwAt)} m` : s.distance === null ? '' : `${s.label ? `${s.label}\n` : ''}${s.distance < 10 ? s.distance.toFixed(1).replace('.', ',') : Math.round(s.distance)} m`, (v) => (this.range.textContent = v))
     this.set('scoped', s.scoped, (v) => this.root.classList.toggle('scoped', v))
     this.set('armed', s.armed, (v) => this.root.classList.toggle('unarmed', !v))
     const st = s.status
+    this.set('frozen', st.frozen, (v) => this.root.classList.toggle('frozen', v))
+    this.set('guarded', st.shield > 0, (v) => this.root.classList.toggle('guarded', v))
+    this.set('shield', Math.round(st.shield * 50), (v) => this.slots.get('shield')!.root.style.setProperty('--s', `${v * 2}%`))
     this.set('kind', st.kind, (v) => {
       this.root.dataset.kind = v
       this.hpLabel.textContent = v === 'solo' ? 'Übungsziel' : 'Leben'
@@ -143,6 +164,15 @@ export class Hud {
     } else {
       this.set('time', time(st.left), (v) => (this.clock.firstElementChild!.textContent = v))
       this.set('points', st.points, (v) => (this.clock.lastElementChild!.textContent = v))
+      this.set('flags', JSON.stringify(st.flags), () => {
+        this.flags.replaceChildren(
+          ...st.flags.map((f) => {
+            const n = el('span', f.tone, FLAG_ICON)
+            n.append(f.text)
+            return n
+          }),
+        )
+      })
       this.set('late', st.left < 30_000, (v) => this.clock.classList.toggle('late', v))
       this.set('safe', st.safe, (v) => this.root.classList.toggle('safe', v))
       this.set('weak', st.alive && st.hp <= 30, (v) => this.root.classList.toggle('weak', v))
@@ -157,7 +187,7 @@ export class Hud {
   }
 
   /** Schadenszahl an einer Bildschirmposition */
-  damage(x: number, y: number, amount: number, kind: Zone | 'burn'): void {
+  damage(x: number, y: number, amount: number | string, kind: Zone | 'burn' | 'ice' | 'block'): void {
     const n = el('span', kind, String(amount))
     n.style.left = `${x + (Math.random() * 36 - 6)}px`
     n.style.top = `${y - 22 - Math.random() * 14}px`

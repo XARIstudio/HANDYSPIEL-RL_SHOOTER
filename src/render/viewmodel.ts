@@ -1,6 +1,6 @@
 import * as THREE from 'three'
-import { SWITCH_MS, type WeaponId } from '../combat/weapons'
-import type { GunId, WeaponModel } from './models'
+import { isGun, SWITCH_MS, type GunId, type WeaponId } from '../combat/weapons'
+import type { WeaponModel } from './models'
 
 interface Feel {
   /** rechts, oben, Tiefe (Meter) */
@@ -91,7 +91,7 @@ export class ViewModel {
   }
 
   select(id: WeaponId): void {
-    this.current = id === 'fireball' ? null : id
+    this.current = isGun(id) ? id : null
     this.sinceSwitch = 0
     this.sinceShot = 99
     for (const k of [this.back, this.up, this.side, this.roll]) k.clear()

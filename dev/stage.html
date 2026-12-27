@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf8"><title>lädt</title>
 <!-- Waffen und Effekte ohne Kamera ansehen: npm run dev, dann dev/stage.html?w=rifle&do=shot&t=40
-     do: idle, shot, reload, charge, explode, burn, down, hit   t: Millisekunden danach   bg: outdoor, room, dark -->
+     do: idle, shot, reload, charge, explode, burn, down, hit, zap, chain, zapmiss, icefly, shatter, icedon, nade, shield, shieldhit, shieldon   t: Millisekunden danach   bg: outdoor, room, dark -->
 <body style="margin:0;background:#000;overflow:hidden"><canvas id="bg" style="position:absolute;inset:0;width:100%;height:100%"></canvas><canvas id="c" style="position:absolute;inset:0;width:100%;height:100%"></canvas>
 <script type="module">
 import { Stage } from '../src/render/stage.ts'
@@ -27,7 +27,16 @@ if (what === 'auto') step(560, (x) => x % 112 === 0 && s.shot(w, [{ p: at, hit: 
 if (what === 'explode') s.explode(5, true)
 if (what === 'down') s.down(box)
 if (what === 'throw') (s.charge(1, 1), step(300), s.throwFireball(9, 0.6, 1))
-step(t, (x) => { if (what === 'reload') st.reload = Number(q.get('r') ?? 0.5); if (what === 'charge') s.charge(1, 1); if (what === 'burn') s.burnOn(box) })
+let guard = 0
+const far = { x: 0.17, y: -0.05, w: 0.055, h: 0.165 }
+if (what === 'zap') s.lightning([{ p: { x: 0, y: -0.02 }, distance: 5 }])
+if (what === 'chain') s.lightning([{ p: { x: 0, y: -0.02 }, distance: 5 }, { p: { x: 0.2, y: 0 }, distance: 9 }, { p: { x: -0.22, y: 0.01 }, distance: 7 }])
+if (what === 'zapmiss') s.lightning([])
+if (what === 'icefly') s.throwIce(8, 0.33)
+if (what === 'shatter') s.shatter(5, true)
+if (what === 'nade') s.throwGrenade(Number(q.get('d') ?? 6))
+if (what.startsWith('shieldh') || what === 'shield') { guard = 1; step(300, () => (st.shield = 1)); if (what === 'shieldhit') for (let i = 0; i < 4; i++) s.shieldHit(false) }
+step(t, (x) => { st.shield = guard; if (what === 'icedon') s.iceOn(0, box); if (what === 'shieldon') s.shieldOn(0, box); if (what === 'pull') { s.pinOut = true; s.charge(1, 1) } if (what === 'reload') st.reload = Number(q.get('r') ?? 0.5); if (what === 'charge') s.charge(1, 1); if (what === 'burn') s.burnOn(box) })
 r.render = draw; s.update(0.0001, st)
 document.title = 'ok'
 </script>

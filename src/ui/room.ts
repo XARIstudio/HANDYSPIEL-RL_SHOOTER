@@ -1,8 +1,8 @@
 import { renderSVG } from 'uqr'
 import { twins } from '../combat/identify'
 import { compareLooks } from '../detect/look'
-import { MAX_NAME, MINUTES, missing, place, ranking } from '../net/match'
-import type { PlayerInfo } from '../net/messages'
+import { MAX_NAME, MINUTES, missing, place, ranking, WIN_CAPS } from '../net/match'
+import { hasTeams, type Mode, type PlayerInfo } from '../net/messages'
 import type { Session } from '../net/session'
 import { CODE_LENGTH, cleanCode } from '../net/transport'
 import { TEAMS } from '../rules'
@@ -51,7 +51,11 @@ export interface RoomActions {
   leave(): void
   /** Auf einen Spieler getippt */
   pick(id: string): void
+  /** Flaggen zeigen oder drucken */
+  flags(): void
 }
+
+const MODE_NAMES: Record<Mode, string> = { ffa: 'Jeder für sich', teams: '2 Teams', ctf: 'Capture the Flag' }
 
 /** Lobby und Ergebnis. Zeichnet nur neu, wenn sich etwas geändert hat. */
 export class RoomView {
@@ -67,7 +71,7 @@ export class RoomView {
 
   update(trouble: string | null): void {
     const s = this.session
-    const sig = JSON.stringify([s.phase, s.players, s.mode, s.teams, s.minutes, s.connected, trouble, this.copied, [...s.looks.values()].map((l) => l.colors)])
+    const sig = JSON.stringify([s.phase, s.players, s.mode, s.teams, s.caps, s.minutes, s.connected, trouble, this.copied, [...s.looks.values()].map((l) => l.colors)])
     if (sig === this.seen) return
     this.seen = sig
     this.root.replaceChildren(s.phase === 'results' ? scoreBoard(s) : this.invite(), this.controls(trouble))
@@ -105,11 +109,11 @@ export class RoomView {
     if (s.isHost) {
       const row = el('div', 'settings')
       row.append(
-        segments([['ffa', 'Jeder gegen jeden'], ['teams', '2 Teams']], s.mode, (m) => s.setMode(m)),
+        segments(Object.entries(MODE_NAMES) as [Mode, string][], s.mode, (m) => s.setMode(m)),
         segments(MINUTES.map((m) => [m, `${m} min`] as [number, string]), s.minutes, (m) => s.setMinutes(m)),
       )
       box.append(row)
-    } else if (s.players.length) box.append(el('p', 'rules', `${s.mode === 'teams' ? '2 Teams' : 'Jeder gegen jeden'}, ${s.minutes} Minuten`))
+    } else if (s.players.length) box.append(el('p', 'rules', `${MODE_NAMES[s.mode]}, ${s.minutes} Minuten`))
 
     const hint = el('p', trouble ? 'warn' : '')
     hint.textContent = trouble ?? this.advice()
@@ -119,7 +123,9 @@ export class RoomView {
     const row = el('div', 'row')
     const ready = button('primary', me ? 'Doch nicht bereit' : s.phase === 'results' ? 'Revanche' : 'Bereit', () => s.setReady(!me))
     ready.disabled = s.players.length < 2 || !s.connected
-    row.append(button('', 'Raum verlassen', this.act.leave), ready)
+    row.append(button('', s.mode === 'ctf' ? 'Verlassen' : 'Raum verlassen', this.act.leave))
+    if (s.mode === 'ctf') row.append(button('', 'Flaggen', this.act.flags))
+    row.append(ready)
     box.append(row)
     return box
   }
@@ -134,19 +140,20 @@ export class RoomView {
     const pair = this.lookalikes()[0]
     if (pair) return twinText(s, pair)
     if (s.players.every((p) => p.ready)) return 'Gleich geht es los.'
+    if (s.mode === 'ctf') return `Stellt je Team eine Flagge auf. Holt die fremde und bringt sie zu eurer: Kamera draufhalten reicht. Wer ${WIN_CAPS} hat, gewinnt.`
     return 'Tippt alle auf „Bereit“. Danach habt ihr 10 Sekunden, um euch zu verteilen.'
   }
 
   lookalikes(): ReturnType<typeof twins> {
     const s = this.session
     if (s.players.length <= 2) return []
-    return twins(s.players.map((p) => ({ id: p.id, team: s.mode === 'teams' ? p.team : null, look: s.looks.get(p.id) ?? null })), compareLooks).sort((a, b) => Number(b.serious) - Number(a.serious))
+    return twins(s.players.map((p) => ({ id: p.id, team: hasTeams(s.mode) ? p.team : null, look: s.looks.get(p.id) ?? null })), compareLooks).sort((a, b) => Number(b.serious) - Number(a.serious))
   }
 
   private players(): HTMLElement {
     const s = this.session
-    const box = el('div', `players${s.mode === 'teams' ? ' teams' : ''}`)
-    if (s.mode === 'teams') {
+    const box = el('div', `players${hasTeams(s.mode) ? ' teams' : ''}`)
+    if (hasTeams(s.mode)) {
       for (const t of [0, 1]) {
         const col = el('div', `team t${t}`, `<h3>Team ${TEAMS[t]}</h3>`)
         for (const p of s.players) if (p.team === t) col.append(this.card(p))
@@ -181,19 +188,21 @@ export function scoreBoard(s: Session): HTMLElement {
   const all = s.standings
   const me = all.find((p) => p.id === s.me)
   let title = 'Runde vorbei'
-  if (me && s.mode === 'teams') {
-    const diff = s.teams[me.team] - s.teams[1 - me.team]
-    title = `${diff > 0 ? 'Gewonnen' : diff < 0 ? 'Verloren' : 'Unentschieden'} ${s.teams[me.team]} : ${s.teams[1 - me.team]}`
+  const ctf = s.mode === 'ctf'
+  if (me && hasTeams(s.mode)) {
+    const score = ctf ? s.caps : s.teams
+    const diff = score[me.team] - score[1 - me.team]
+    title = `${diff > 0 ? 'Gewonnen' : diff < 0 ? 'Verloren' : 'Unentschieden'} ${score[me.team]} : ${score[1 - me.team]}`
   } else if (me && all.length > 1) {
     const mine = place(me, all)
     const shared = all.filter((p) => place(p, all) === mine).length > 1
     title = mine > 1 ? (all.length > 2 ? `Platz ${mine}` : 'Verloren') : shared ? 'Unentschieden' : 'Gewonnen'
   }
   box.append(el('h2', '', title))
-  const t = el('table', `final${all.length > 2 ? ' many' : ''}`, '<tr><th></th><th>Abschüsse</th><th>Tode</th><th>Treffer</th></tr>')
-  const rows = s.mode === 'teams' ? [0, 1].flatMap((team) => ranking(all.filter((p) => p.team === team))) : ranking(all)
+  const t = el('table', `final${all.length > 2 ? ' many' : ''}`, `<tr><th></th>${ctf ? '<th>Flaggen</th>' : ''}<th>Abschüsse</th><th>Tode</th>${ctf ? '' : '<th>Treffer</th>'}</tr>`)
+  const rows = hasTeams(s.mode) ? [0, 1].flatMap((team) => ranking(all.filter((p) => p.team === team))) : ranking(all)
   for (const p of rows) {
-    const tr = el('tr', `${p.id === s.me ? 'me' : ''}${s.mode === 'teams' ? ` t${p.team}` : ''}`, `<td></td><td>${p.kills}</td><td>${p.deaths}</td><td>${p.shots ? Math.round((p.hits / p.shots) * 100) : 0} %</td>`)
+    const tr = el('tr', `${p.id === s.me ? 'me' : ''}${hasTeams(s.mode) ? ` t${p.team}` : ''}`, `<td></td>${ctf ? `<td>${p.caps}</td>` : ''}<td>${p.kills}</td><td>${p.deaths}</td>${ctf ? '' : `<td>${p.shots ? Math.round((p.hits / p.shots) * 100) : 0} %</td>`}`)
     tr.children[0].textContent = p.name
     t.append(tr)
   }
@@ -229,7 +238,7 @@ export function playerView(s: Session, id: string, act: { scan(): void; back(): 
   } else {
     card.append(el('p', '', 'Das Handy merkt sich nur die Farben von Oberteil und Hose. Es wird kein Bild gespeichert oder verschickt.'), button('primary', p.look ? 'Neu scannen' : 'Kleidung scannen', act.scan))
   }
-  if (s.mode === 'teams' && (mine || s.isHost)) {
+  if (hasTeams(s.mode) && (mine || s.isHost)) {
     card.append(
       button('', `In Team ${TEAMS[1 - p.team]} wechseln`, () => {
         s.setTeam(id, 1 - p.team)

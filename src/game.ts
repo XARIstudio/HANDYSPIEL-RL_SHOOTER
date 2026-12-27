@@ -2,13 +2,14 @@ import { buzz, type Sound } from './audio'
 import type { Camera } from './camera'
 import { Arsenal } from './combat/arsenal'
 import { degToUnits, estimateDistance, type PersonBox } from './combat/geometry'
-import { personAt, resolveFireball, resolveShot, type HitResult, type Zone } from './combat/hit'
+import { personAt, resolveBlast, resolveFlight, resolveLightning, resolveShot, throwDistance, type HitResult, type Zone } from './combat/hit'
 import { Identifier } from './combat/identify'
-import { WEAPONS, WEAPON_ORDER, type WeaponId } from './combat/weapons'
+import { ATTACK_ORDER, WEAPONS, WEAPON_ORDER, type AttackId, type WeaponId } from './combat/weapons'
 import { Streak } from './combat/streak'
 import { CropPlanner } from './detect/crop'
 import { LookReader } from './detect/look'
 import { Tracker } from './detect/tracker'
+import type { FlagEye } from './detect/flag'
 import type { Crop, Detection, Detector } from './detect/types'
 import type { Motion } from './motion'
 import type { Stage } from './render/stage'
@@ -36,7 +37,11 @@ export class Game {
   private lookedAt = 0
   private planner = new CropPlanner()
   private wasArmed = true
-  private fireball: { at: number; charge: number } | null = null
+  /** Was gerade fliegt oder gleich knallt */
+  private flying: { id: AttackId; at: number; charge: number; warnAt: number } | null = null
+  private shieldWas = 0
+  /** Flagge von Team 0 oder 1 vor der Kamera. Nur gesetzt, wenn der Modus Flaggen hat. */
+  onFlag: ((team: number) => void) | null = null
   private raf = 0
   private last = 0
   private lastDetect = 0
@@ -58,6 +63,7 @@ export class Game {
     private detector: Detector,
     private sound: Sound,
     private motion: Motion,
+    private flagEye: FlagEye,
     public rules: Rules,
     onPause: () => void,
   ) {
@@ -72,6 +78,7 @@ export class Game {
       pause: onPause,
     })
     this.stage.select(this.arsenal.current)
+    this.stage.onClink = () => this.sound.play('clink', 0.5)
   }
 
   get running(): boolean {
@@ -97,13 +104,34 @@ export class Game {
 
   /** Neue Runde oder Wiedereinstieg */
   refill(): void {
-    this.fireball = null
+    this.drop()
     this.arsenal.refill()
   }
 
   newRound(): void {
     this.streak.reset()
     this.refill()
+  }
+
+  /** Alles, was noch fliegt, zählt nicht mehr */
+  private drop(): void {
+    this.flying = null
+    this.stage.cancelThrows()
+  }
+
+  /** Von Eis getroffen: Waffe klemmt */
+  freeze(ms: number): void {
+    this.arsenal.freeze(performance.now() + ms)
+    this.sound.stopPending()
+    this.sound.play('freeze', 0.9)
+    buzz([30, 20, 30, 20, 60])
+  }
+
+  /** Eigener Schild hat etwas abgefangen */
+  blocked(broken: boolean): void {
+    this.stage.shieldHit(broken)
+    this.sound.play(broken ? 'shieldDown' : 'plate', 0.9)
+    buzz(broken ? [60, 30, 60] : 35)
   }
 
   /** Selbst ausgeschaltet */
@@ -136,23 +164,26 @@ export class Game {
     if (!armed && this.wasArmed) {
       // Ausgeschieden oder Runde steht: alles sofort beenden
       this.arsenal.pause()
-      this.fireball = null
-      this.stage.cancelFireball()
+      this.drop()
       this.sound.fireLevel(0)
     }
     this.wasArmed = armed
     this.arsenal.tick(now)
     this.handleEvents(now, people)
-    this.updateFireball(now, people)
+    this.updateFlying(now, people)
     this.updateTarget(now, people)
 
     const aimed = personAt(people, { x: 0, y: 0 })
     const target = aimed && this.who(aimed.box)
     const a = this.arsenal
     const reload = a.reloading ? Math.max(0.001, a.reloadProgress(now)) : 0
+    const status = this.rules.status(now)
+    if (this.shieldWas > 0 && status.shield <= 0 && armed) this.sound.play('shieldDown', 0.25)
+    this.shieldWas = status.shield
+    this.stage.pinOut = a.current === 'grenade' && a.charging
     this.stage.charge(a.chargeLevel(now), 1 - a.cooldown('fireball', now))
-    if (a.charging) this.sound.fireLevel(0.25 + a.chargeLevel(now) * 0.6)
-    this.stage.update(dt, { reload, empty: a.spec.magazine !== null && a.ammo() === 0, hidden: a.zoomed || !armed, turn: this.motion.step() })
+    if (a.charging && a.current === 'fireball') this.sound.fireLevel(0.25 + a.chargeLevel(now) * 0.6)
+    this.stage.update(dt, { reload, empty: a.spec.magazine !== null && a.ammo() === 0, hidden: a.zoomed || !armed, shield: armed ? status.shield : 0, turn: this.motion.step() })
 
     this.hud.update({
       weapon: a.current,
@@ -160,7 +191,8 @@ export class Game {
       reload,
       charge: a.chargeLevel(now),
       charging: a.charging,
-      fireCooldown: a.cooldown('fireball', now),
+      wait: Object.fromEntries(ATTACK_ORDER.map((id) => [id, a.cooldown(id, now)])) as Record<AttackId, number>,
+      throwAt: a.current === 'grenade' && a.charging ? throwDistance(a.spec, a.chargeLevel(now)) : null,
       spreadPx: degToUnits(a.spreadDeg) * this.unitPx,
       aim: aimed?.zone ?? null,
       distance: aimed ? estimateDistance(aimed.box) : null,
@@ -168,7 +200,7 @@ export class Game {
       target: aimed ? this.rules.state(target) : 'up',
       label: aimed ? this.rules.name(target) : '',
       armed,
-      status: this.rules.status(now),
+      status,
     })
 
     const fps = this.frames.get(now)
@@ -200,6 +232,7 @@ export class Game {
   private look(now: number): void {
     const v = this.camera.video
     if (v.readyState < 2 || v.paused) return
+    if (this.onFlag && this.rules.armed) this.flagEye.look(v, now, this.onFlag)
     if (now - this.seenAt > SURROUND_MS) {
       this.seenAt = now
       this.stage.see(v)
@@ -272,24 +305,58 @@ export class Game {
           this.sound.stopPending()
           this.sound.play('draw', 0.4)
           break
+        case 'chargeStart':
+          if (e.weapon === 'grenade') this.sound.play('pinPull', 0.7)
+          break
         case 'chargeCancel':
           this.sound.fireLevel(0)
           break
-        case 'throw': {
-          const aimed = personAt(people, { x: 0, y: 0 }, degToUnits(2))
-          const distance = aimed ? Math.min(20, estimateDistance(aimed.box)) : 9
-          const seconds = Math.max(0.3, distance / WEAPONS.fireball.fireball!.speed)
-          this.fireball = { at: now + seconds * 1000, charge: e.charge }
-          this.rules.shot(false)
-          if (aimed) this.rules.warn(this.who(aimed.box), seconds * 1000)
-          this.stage.throwFireball(distance, seconds, e.charge)
-          this.sound.fireLevel(0)
-          this.sound.play('whoosh', 0.8)
-          buzz(30)
+        case 'shield':
+          this.rules.raiseShield()
+          this.stage.shieldUp()
+          this.sound.play('shieldUp', 0.8)
+          buzz(25)
           break
-        }
+        case 'throw':
+          this.cast(e.weapon as AttackId, e.charge, now, people)
+          break
       }
     }
+  }
+
+  private cast(id: AttackId, charge: number, now: number, people: PersonBox[]): void {
+    const spec = WEAPONS[id]
+    const aimed = personAt(people, { x: 0, y: 0 }, degToUnits(2))
+    this.sound.fireLevel(0)
+    buzz(30)
+    if (id === 'lightning') {
+      const hits = resolveLightning(people, spec)
+      this.stage.lightning(hits.map((h) => ({ p: h.point, distance: h.distance })))
+      this.sound.play('zap', 1)
+      this.rules.shot(hits.some((h) => this.counts(h)))
+      this.applyAll(hits, id)
+      return
+    }
+    this.rules.shot(false)
+    if (spec.blast) {
+      const distance = throwDistance(spec, charge)
+      this.stage.throwGrenade(distance)
+      this.sound.play('whoosh', 0.5)
+      // Vorwarnung erst, wenn sie bei den Leuten liegt
+      this.flying = { id, at: now + spec.blast.fuseMs, charge, warnAt: now + spec.blast.fuseMs * 0.5 }
+      return
+    }
+    const distance = aimed ? Math.min(20, estimateDistance(aimed.box)) : 9
+    const seconds = Math.max(id === 'ice' ? 0.2 : 0.3, distance / spec.flight!.speed)
+    if (aimed) this.rules.warn(this.who(aimed.box), seconds * 1000, id)
+    if (id === 'ice') {
+      this.stage.throwIce(distance, seconds)
+      this.sound.play('iceThrow', 0.9)
+    } else {
+      this.stage.throwFireball(distance, seconds, charge)
+      this.sound.play('whoosh', 0.8)
+    }
+    this.flying = { id, at: now + seconds * 1000, charge, warnAt: Infinity }
   }
 
   private shoot(id: WeaponId, spreadDeg: number, people: PersonBox[]): void {
@@ -307,28 +374,68 @@ export class Game {
     return s !== 'mate' && s !== 'unknown'
   }
 
+  /** Mehrere Treffer auf einmal. Dieselbe Person zählt nur einmal, auch wenn zwei im Bild sie sein könnten. */
+  private applyAll(hits: HitResult[], weapon: WeaponId): void {
+    const best = new Map<string | null, HitResult>()
+    for (const h of hits) {
+      const who = this.who(h.targetId)
+      if (who !== null && (best.get(who)?.damage ?? 0) < h.damage) best.set(who, h)
+    }
+    for (const h of best.values()) this.applyHit(h, weapon)
+  }
+
   private applyHit(h: HitResult, weapon: WeaponId): void {
     const result = this.rules.strike(this.who(h.targetId), h, weapon)
     if (result === 'nothing') return
+    if (result === 'blocked') {
+      this.number(h.point.x, h.point.y, 'Schild', 'block')
+      this.sound.play('plate', 0.5)
+      return
+    }
     const killed = result === 'kill'
-    this.number(h.point.x, h.point.y, h.damage, h.zone)
+    this.number(h.point.x, h.point.y, h.damage, WEAPONS[weapon].freezeMs ? 'ice' : h.zone)
     this.hud.hit(h.zone, killed)
     this.sound.play(h.zone === 'head' ? 'head' : 'hit', 0.6, 0.03)
     if (killed) this.celebrate(h.zone === 'head' ? 'Kopftreffer' : 'Ausgeschaltet')
   }
 
-  private updateFireball(now: number, people: PersonBox[]): void {
-    const f = this.fireball
-    if (!f || now < f.at) return
-    this.fireball = null
-    const spec = WEAPONS.fireball
-    const hit = resolveFireball(people, spec, f.charge)
-    this.stage.explode(hit?.distance ?? 9, hit !== null)
-    this.sound.play('explosion', 1)
-    buzz([60, 30, 40])
+  private updateFlying(now: number, people: PersonBox[]): void {
+    const f = this.flying
+    if (!f) return
+    const spec = WEAPONS[f.id]
+    const nade = this.stage.grenade
+    if (now >= f.warnAt && nade) {
+      f.warnAt = Infinity
+      const near = new Set(resolveBlast(people, spec, nade.p, nade.distance).map((h) => this.who(h.targetId)))
+      for (const who of near) this.rules.warn(who, f.at - now, f.id)
+    }
+    if (now < f.at) return
+    this.flying = null
+    if (spec.blast) {
+      const at = nade ?? { p: { x: 0, y: 0 }, distance: throwDistance(spec, f.charge) }
+      const hits = resolveBlast(people, spec, at.p, at.distance)
+      this.stage.explode(at.distance, hits.length > 0, at.p)
+      this.boom()
+      if (hits.some((h) => this.counts(h))) this.rules.lateHit()
+      this.applyAll(hits, f.id)
+      return
+    }
+    const hit = resolveFlight(people, spec, f.charge)
+    if (f.id === 'ice') {
+      this.stage.shatter(hit?.distance ?? 9, hit !== null)
+      this.sound.play('iceHit', 0.9)
+    } else {
+      this.stage.explode(hit?.distance ?? 9, hit !== null)
+      this.boom()
+    }
     if (!hit) return
     if (this.counts(hit)) this.rules.lateHit()
-    this.applyHit(hit, 'fireball')
+    this.applyHit(hit, f.id)
+  }
+
+  private boom(): void {
+    this.sound.play('explosion', 1)
+    buzz([60, 30, 40])
   }
 
   private updateTarget(now: number, people: PersonBox[]): void {
@@ -339,6 +446,9 @@ export class Game {
     }
     const fire = nearest(people.filter((p) => this.rules.burning(this.who(p))))
     if (fire) this.stage.burnOn(fire)
+    const visible = [...people].sort((a, b) => fromCenter(a) - fromCenter(b))
+    visible.filter((p) => this.rules.frozen(this.who(p))).slice(0, 2).forEach((p, i) => this.stage.iceOn(i, p))
+    visible.filter((p) => this.rules.shielded(this.who(p))).slice(0, 3).forEach((p, i) => this.stage.shieldOn(i, p))
   }
 
   /** Abschuss anzeigen (mit anderen erst, wenn der Getroffene ihn bestätigt). first = der erste dieser Runde */
@@ -354,7 +464,7 @@ export class Game {
     if (near) this.stage.down(near)
   }
 
-  private number(x: number, y: number, amount: number, kind: Zone | 'burn'): void {
+  private number(x: number, y: number, amount: number | string, kind: Zone | 'burn' | 'ice' | 'block'): void {
     this.hud.damage(innerWidth / 2 + x * this.unitPx, innerHeight / 2 + y * this.unitPx, amount, kind)
   }
 

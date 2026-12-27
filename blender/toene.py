@@ -321,6 +321,113 @@ def sting(level):
     return master(y, 1.5)
 
 
+def zap():
+    """Blitz: Knistern läuft voraus, dann ein harter Riss mit kurzem Donner"""
+    global rng
+    rng = np.random.default_rng(91)
+    sec = 1.0
+    t = T(sec)
+    x = np.zeros(len(t))
+    # Riss: viele kleine Entladungen dicht hintereinander
+    for i in range(90):
+        at = 0.004 + rng.exponential(0.045)
+        k = band(noise(0.006), rng.uniform(900, 2600), rng.uniform(6000, 13000)) * np.exp(-T(0.006) * 620)
+        put(x, k, at, rng.uniform(0.5, 2.2) * np.exp(-at * 9))
+    x += band(noise(sec), 500, 5200) * np.exp(-t * 26) * 1.1
+    # Strom brummt unsauber
+    hum = np.sign(np.sin(2 * np.pi * 100 * t + 2.2 * np.sin(2 * np.pi * 47 * t))) * np.clip(band(noise(sec), None, 40) * 9, 0, 1)
+    x += band(hum, 250, 5000) * np.exp(-t * 9) * 0.55
+    low = band(noise(sec), 60, 340)
+    x += low / low.std() * np.exp(-t * 8) * 0.42
+    x = np.tanh(x * 1.7)
+    ir = outdoor(1.6, 4.2, 1.0, [(0.06, 0.6), (0.14, 0.5), (0.3, 0.3)], 12)
+    out = np.zeros((len(x) + len(ir), 2))
+    out[:len(x)] += x[:, None]
+    w = wet(x, ir, 0.55)
+    out[:len(w)] += w
+    return master(out, 1.4)
+
+
+def crackle():
+    """Knistern in der Hand"""
+    global rng
+    rng = np.random.default_rng(92)
+    x = np.zeros((int(0.5 * SR), 2))
+    for _ in range(26):
+        k = band(noise(0.005), rng.uniform(1400, 3500), 12000) * np.exp(-T(0.005) * 800)
+        put(x, k[:, None] * rng.uniform(0.3, 1, 2), rng.uniform(0, 0.42), rng.uniform(0.3, 1.2))
+    return master(x, 1.2)
+
+
+def ice(kind):
+    """throw: Splitter zischt los, hit: Eis zerspringt, freeze: Eis wächst und knackt"""
+    global rng
+    rng = np.random.default_rng({'throw': 101, 'hit': 102, 'freeze': 103}[kind])
+    sec = {'throw': 0.5, 'hit': 0.7, 'freeze': 1.3}[kind]
+    t = T(sec)
+    x = np.zeros(len(t))
+    glass = lambda f, d, g, s: ring([(f, g, d), (f * 1.71, g * 0.7, d * 1.3), (f * 2.63, g * 0.5, d * 1.7)], s, int(rng.integers(1e6)), 0.02)
+    if kind == 'throw':
+        q = np.linspace(0, 1, len(t))
+        x += band(noise(sec), 1200, 7000) * np.exp(-(((q - 0.25) / 0.16) ** 2)) * 0.9 + band(noise(sec), 350, 1200) * np.exp(-(((q - 0.3) / 0.2) ** 2))
+        for i in range(5):
+            put(x, glass(rng.uniform(1700, 3600), 26, 0.22, 0.2), 0.01 + i * 0.03)
+    elif kind == 'hit':
+        x += band(noise(sec), 700, 8000) * np.exp(-t * 60) * 1.7 + band(noise(sec), 150, 700) * np.exp(-t * 38) * 1.5
+        for _ in range(34):
+            at = rng.exponential(0.11)
+            put(x, glass(rng.uniform(1300, 5200), rng.uniform(25, 60), 0.34, 0.16), at, np.exp(-at * 5))
+    else:
+        grow = band(noise(sec), 900, 5200)
+        x += grow / grow.std() * np.sin(np.pi * np.minimum(1, t / 0.9)) * 0.10
+        for _ in range(46):
+            at = rng.uniform(0, 0.95) ** 1.3
+            k = band(noise(0.02), rng.uniform(500, 1600), rng.uniform(3500, 8000)) * np.exp(-T(0.02) * 260)
+            put(x, k, at, rng.uniform(0.3, 1.3))
+        for i in range(6):
+            put(x, glass(rng.uniform(1100, 2600), 18, 0.13, 0.3), 0.1 + i * 0.14)
+    return master(roomy(attack(x, 0.3), 104, 0.8), 1.4)
+
+
+def plate(seed, hard):
+    """Schlag auf dickes Polycarbonat: dumpf, mit wenig Klang"""
+    r = np.random.default_rng(seed)
+    t = T(0.4)
+    n = r.standard_normal(len(t))
+    x = band(n, 900, 5000) * np.exp(-t * 120) * 1.4 * hard + band(n, 180, 800) * np.exp(-t * 42) * 1.5
+    x += ring([(235, 0.5, 20), (412, 0.42, 25), (690, 0.35, 32), (1180, 0.25, 46), (1930, 0.16, 70)], 0.4, seed, 0.01) * 0.9
+    return master(roomy(attack(x, 0.2), seed, 0.6), 1.5)
+
+
+def shield(up):
+    parts_ = [(0, scrape(5, 0.10, 500, 4200, 'arc'), 0.6), (0.11, knock(6, 640, 0.35, 0.8, 0.2, 0.9), 1.3), (0.135, knock(7, 1250, 0.5, 1.0, 0.1, 0.7), 0.6)]
+    if not up:
+        r = np.random.default_rng(8)
+        parts_ = [(0, knock(9, 620, 0.4, 0.9, 0.2, 0.7), 1.4)] + [(float(r.exponential(0.09)), knock(20 + i, float(r.uniform(900, 2600)), 0.2, 1.2, 0.08, 0.5), float(r.uniform(0.2, 0.7))) for i in range(14)]
+    return master(roomy(seq(0.7, 3, *parts_), 8, 0.8), 1.4)
+
+
+def clink():
+    """Granate schlägt auf und rollt"""
+    x = seq(0.9, 4, (0, knock(41, 1650, 0.2, 0.9, 0.16, 1.0), 1.2), (0.21, knock(42, 1720, 0.15, 0.9, 0.14, 0.9), 0.7), (0.34, knock(43, 1600, 0.1, 0.9, 0.12, 0.8), 0.45), (0.42, knock(44, 1690, 0.1, 0.9, 0.12, 0.8), 0.3), (0.46, scrape(45, 0.36, 300, 2600, 'down'), 0.22))
+    return master(roomy(x, 46, 0.8), 1.3)
+
+
+def flag(kind):
+    """Drei klare Signale: genommen (steigt), erobert (Akkord), verloren (fällt)"""
+    notes = {'Taken': [(0, 392, 1), (0.12, 587, 1)], 'Score': [(0, 392, 0.8), (0.12, 494, 0.8), (0.24, 587, 0.9), (0.38, 784, 1.2)], 'Lost': [(0, 523, 1), (0.16, 370, 1.1)]}[kind]
+    sec = 1.5
+    x = np.zeros(int(sec * SR))
+    for at, f, g in notes:
+        s = T(0.9)
+        y = sum(np.sin(2 * np.pi * f * k * s + 0.4 * np.sin(2 * np.pi * 5 * s)) * a * np.exp(-s * (3.5 + k)) for k, a in ((1, 0.7), (2, 0.45), (3, 0.28), (4, 0.14)))
+        put(x, y * (1 - np.exp(-s * 120)), at, g)
+    ir = outdoor(1.2, 5, 0.8, [], 61)
+    out = wet(x, ir, 0.4)
+    out[:len(x)] += x[:, None]
+    return master(out, 1.3)
+
+
 def all_sounds():
     out = {}
     for g, p in GUNS.items():
@@ -336,6 +443,14 @@ def all_sounds():
     out['whoosh'] = whoosh
     out['hit1'], out['hit2'] = (lambda: body_hit(70)), (lambda: body_hit(71))
     out['head'] = lambda: body_hit(72, True)
+    out['zap'], out['crackle'] = zap, crackle
+    out['iceThrow'], out['iceHit'], out['freeze'] = (lambda: ice('throw')), (lambda: ice('hit')), (lambda: ice('freeze'))
+    out['plate1'], out['plate2'] = (lambda: plate(81, 1.0)), (lambda: plate(82, 0.8))
+    out['shieldUp'], out['shieldDown'] = (lambda: shield(True)), (lambda: shield(False))
+    out['pinPull'] = lambda: master(roomy(seq(0.3, 9, (0, scrape(9, 0.07, 1800, 9000, 'up'), 0.6), (0.07, knock(47, 2900, 0.15, 1.3, 0.12, 1.0), 1.0), (0.12, knock(48, 3300, 0.1, 1.3, 0.1, 0.9), 0.5)), 9, 0.6), 1.2)
+    out['clink'] = clink
+    for k in ('Taken', 'Score', 'Lost'):
+        out[f'flag{k}'] = lambda k=k: flag(k)
     for i in (1, 2, 3, 4):
         out[f'sting{i}'] = lambda i=i: sting(i)
     return out
