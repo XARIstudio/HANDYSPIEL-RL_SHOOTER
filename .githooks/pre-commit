@@ -1,0 +1,3 @@
+#!/bin/sh
+# Öffentliches Repo: keine Schlüssel, nichts Persönliches
+exec node scripts/check-public.mjs

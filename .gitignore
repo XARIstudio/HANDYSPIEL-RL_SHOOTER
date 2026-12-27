@@ -1,0 +1,14 @@
+node_modules/
+dist/
+public/detect/
+*.log
+
+# Nie ins öffentliche Repo
+.env*
+*.pem
+*.key
+*.p12
+*.local
+*.local.*
+.claude/
+.DS_Store

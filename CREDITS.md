@@ -1,0 +1,9 @@
+# Quellen
+
+Waffen, Effekte, Oberflächen, Symbole und Geräusche sind für dieses Spiel selbst erzeugt (im Code).
+
+| Was | Lizenz |
+|---|---|
+| [Three.js](https://threejs.org) | MIT |
+| [MediaPipe Tasks Vision](https://ai.google.dev/edge/mediapipe) 0.10.21 | Apache 2.0 |
+| EfficientDet-Lite0 (Modell für die Personenerkennung, Google) | Apache 2.0 |
