@@ -6,6 +6,9 @@ export interface MockPerson {
   y: number
   w: number
   h: number
+  /** Farben von Oberteil und Hose, für Tests mit mehreren Spielern */
+  shirt?: string
+  legs?: string
 }
 
 /** Erfundene Personen statt echter Erkennung, für Tests und Entwicklung (?mock=1) */
@@ -14,6 +17,7 @@ export class MockDetector implements Detector {
   readonly trouble = ''
   readonly blocking = false
   ready = false
+  private canvas = document.createElement('canvas')
 
   constructor(private script: (time: number) => MockPerson[] = wander) {}
 
@@ -25,13 +29,32 @@ export class MockDetector implements Detector {
   async detect(_video: HTMLVideoElement, crop: Crop, time: number): Promise<Detection | null> {
     if (!this.ready) return null
     this.ready = false
+    const people = this.script(time)
+    this.paint(people, crop)
     await new Promise((r) => setTimeout(r, 60))
     this.ready = true
-    return { time, crop, boxes: toCrop(this.script(time), crop) }
+    return { time, crop, boxes: toCrop(people, crop), image: this.canvas }
   }
 
   close(): void {
     this.ready = false
+  }
+
+  private paint(people: MockPerson[], crop: Crop): void {
+    const size = (this.canvas.width = this.canvas.height = 320)
+    const g = this.canvas.getContext('2d')!
+    g.fillStyle = '#8a8f86'
+    g.fillRect(0, 0, size, size)
+    const k = size / crop.size
+    for (const p of people) {
+      const part = (color: string, from: number, to: number) => {
+        g.fillStyle = color
+        g.fillRect((p.x + crop.size / 2) * k, (p.y + p.h * from + crop.size / 2) * k, p.w * k, p.h * (to - from) * k)
+      }
+      part('#c49a80', 0, 0.16)
+      part(p.shirt ?? '#a02020', 0.16, 0.52)
+      part(p.legs ?? '#303850', 0.52, 1)
+    }
   }
 }
 
@@ -50,6 +73,11 @@ export function toCrop(people: MockPerson[], crop: Crop): RawBox[] {
 /** Steht genau im Fadenkreuz (?mock=still) */
 export function still(): MockPerson[] {
   return [{ x: -0.045, y: -0.11, w: 0.09, h: 0.27 }]
+}
+
+/** Der Test bestimmt selbst, wer wo steht (?mock=test) */
+export function staged(): MockPerson[] {
+  return (globalThis as { rlsPeople?: MockPerson[] }).rlsPeople ?? []
 }
 
 /** Eine Person in etwa 5 m, die langsam hin und her geht */

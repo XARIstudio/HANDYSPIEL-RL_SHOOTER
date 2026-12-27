@@ -100,7 +100,7 @@ export class MediaPipeDetector implements Detector {
     }
     this.g.drawImage(video, INPUT / 2 - (vw / 2) * k, INPUT / 2 - (vh / 2) * k, vw * k, vh * k)
     const boxes = await this.run(time)
-    return boxes && { time, crop, boxes }
+    return boxes && { time, crop, boxes, image: this.canvas }
   }
 
   close(): void {

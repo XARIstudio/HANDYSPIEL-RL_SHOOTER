@@ -2,24 +2,27 @@ import './ui/style.css'
 import { Sound, buzz } from './audio'
 import { Camera, inAppBrowser } from './camera'
 import { MediaPipeDetector } from './detect/mediapipe'
-import { MockDetector, still } from './detect/mock'
+import { MockDetector, staged, still } from './detect/mock'
 import type { Detector } from './detect/types'
 import { Game } from './game'
 import { install, installed, setupApp } from './install'
 import { Motion } from './motion'
 import { PeerTransport } from './net/peer'
 import { Session, type SessionEvent } from './net/session'
+import { cleanName } from './net/match'
 import { newCode } from './net/transport'
 import { Stage } from './render/stage'
-import { Duel, Training } from './rules'
+import { Training, Versus } from './rules'
 import { button, el } from './ui/dom'
-import { RoomView, joinView, roomFromLink, scoreTable } from './ui/room'
+import { RoomView, joinView, playerView, roomFromLink, scoreBoard, twinText } from './ui/room'
+import { ScanView } from './ui/scan'
 
 type Mode = { kind: 'solo' } | { kind: 'host' } | { kind: 'join'; code: string }
 
 const params = new URLSearchParams(location.search)
 const SAFE_KEY = 'rls-hinweis'
 const ID_KEY = 'rls-id'
+const NAME_KEY = 'rls-name'
 const app = document.getElementById('app')!
 
 const video = el('video')
@@ -39,12 +42,16 @@ let detector: Detector | null = null
 let game: Game | null = null
 let playing = false
 const training = new Training()
+/** Wer mich zuletzt erwischt hat */
+let killer = ''
 let mode: Mode = { kind: 'solo' }
 let room: { session: Session; view: RoomView; trouble: string | null; timer: number; beeped: number } | null = null
+let scan: ScanView | null = null
 let debugWanted = params.has('debug') && params.get('debug') !== '0'
 const portrait = matchMedia('(orientation: portrait)')
 
 function show(cls: string, ...content: (Node | string)[]): void {
+  stopScan()
   screen.className = `screen ${cls}`
   screen.replaceChildren(...content)
   screen.hidden = false
@@ -148,7 +155,7 @@ async function launch(): Promise<void> {
     const stageReady = stage ?? Stage.create(canvas, (f) => ((part.stage = f), report()))
     if (stageReady instanceof Promise) stageReady.catch(() => {})
     if (!detector) {
-      const d = params.has('mock') ? new MockDetector(params.get('mock') === 'still' ? still : undefined) : new MediaPipeDetector(params.get('ki'))
+      const d = params.has('mock') ? new MockDetector({ still, test: staged }[params.get('mock')!]) : new MediaPipeDetector(params.get('ki'))
       text.textContent = 'Waffen und Personenerkennung werden geladen (beim ersten Mal etwa 25 MB) …'
       await d.init((f) => {
         part.ki = f
@@ -183,6 +190,7 @@ async function launch(): Promise<void> {
 }
 
 function play(): void {
+  stopScan()
   playing = true
   screen.hidden = true
   document.body.classList.add('playing')
@@ -217,7 +225,7 @@ function pause(): void {
   show('dim', card)
 }
 
-// ---------- 1 gegen 1 ----------
+// ---------- Raum ----------
 
 /** Bleibt beim Neuladen gleich, damit man in die laufende Runde zurückkommt */
 function playerId(): string {
@@ -232,6 +240,15 @@ function playerId(): string {
   return fresh
 }
 
+function myName(name?: string): string {
+  try {
+    if (name) localStorage.setItem(NAME_KEY, name)
+    return localStorage.getItem(NAME_KEY) ?? ''
+  } catch {
+    return '' // privater Modus
+  }
+}
+
 function openRoom(): void {
   if (mode.kind === 'solo' || !game) return
   closeRoom()
@@ -239,11 +256,11 @@ function openRoom(): void {
   const code = mode.kind === 'join' ? mode.code : newCode()
   // Code zufällig schon vergeben: einfach mit einem neuen nochmal
   const net = new PeerTransport(host, code, openRoom)
-  const session = new Session(playerId(), net)
-  const r = { session, view: new RoomView(session, code, leaveRoom), trouble: null as string | null, timer: 0, beeped: 0 }
+  const session = new Session(playerId(), net, undefined, myName())
+  const r = { session, view: new RoomView(session, code, { leave: leaveRoom, pick: pickPlayer }), trouble: null as string | null, timer: 0, beeped: 0 }
   net.onTrouble = (t) => (r.trouble = t)
   room = r
-  game.rules = new Duel(session)
+  game.rules = new Versus(session)
   if (!host) history.replaceState(null, '', `#raum=${code}`)
   r.timer = window.setInterval(roomTick, 100)
   showRoom()
@@ -274,6 +291,49 @@ function showRoom(): void {
   show('dim', room.view.root)
 }
 
+function pickPlayer(id: string): void {
+  if (!room) return
+  const s = room.session
+  show('dim', playerView(s, id, {
+    back: showRoom,
+    scan: () => startScan(id),
+    rename: (name) => {
+      const clean = cleanName(name)
+      if (clean) s.rename(myName(clean) || clean)
+      showRoom()
+    },
+  }))
+}
+
+/** Kleidung eines Mitspielers aufnehmen, danach gleich den Nächsten anbieten */
+function startScan(id: string): void {
+  if (!room || !detector) return
+  const { session: s, view } = room
+  if (s.self?.ready) s.setReady(false)
+  const v = new ScanView(video, detector, s.nameOf(id), {
+    close: showRoom,
+    done: (look) => {
+      s.setLook(id, look)
+      // Beim Gast kommt die Bestätigung erst mit der nächsten Nachricht
+      s.looks.set(id, look)
+      sound.play('go', 0.6, 0)
+      buzz([40, 40, 40])
+      const pair = view.lookalikes().find((t) => t.a === id || t.b === id)
+      const next = s.players.find((p) => p.id !== s.me && p.id !== id && !p.look)
+      return { warn: pair ? twinText(s, pair) : '', next: next ? { name: next.name, go: () => startScan(next.id) } : null }
+    },
+  })
+  show('scanning', v.root)
+  document.body.classList.add('scanning')
+  scan = v
+}
+
+function stopScan(): void {
+  scan?.stop()
+  scan = null
+  document.body.classList.remove('scanning')
+}
+
 function roomTick(): void {
   const r = room
   if (!r || !game) return
@@ -287,12 +347,12 @@ function roomTick(): void {
 
   const left = Math.ceil(s.left() / 1000)
   const now = performance.now()
-  if (s.paused) game.hud.middle('Verbindung weg', `Runde steht. Warte noch ${Math.ceil(s.waitLeft() / 1000)} s …`)
+  if (s.paused) game.hud.middle('Verbindung weg', `${!s.connected && s.players.length > 2 ? 'Die anderen spielen weiter' : 'Runde steht'}. Warte noch ${Math.ceil(s.waitLeft() / 1000)} s …`)
   else if (s.phase === 'countdown') {
     game.hud.middle(String(left), 'Verteilt euch')
     if (left <= 5 && r.beeped !== left) sound.play('beep', 0.5, 0)
     r.beeped = left
-  } else if (!s.life.alive) game.hud.middle('Ausgeschaltet', `Wieder dabei in ${Math.max(1, Math.ceil((s.life.respawnAt - now) / 1000))} s`, 'dead')
+  } else if (!s.life.alive) game.hud.middle('Ausgeschaltet', `${killer && s.standings.length > 2 ? `Von ${s.nameOf(killer)}. ` : ''}Wieder dabei in ${Math.max(1, Math.ceil((s.life.respawnAt - now) / 1000))} s`, 'dead')
   else game.hud.middle('')
 }
 
@@ -323,6 +383,7 @@ function roomEvent(e: SessionEvent): void {
       break
     case 'died':
       game.died()
+      killer = e.by
       sound.play('died', 0.9, 0)
       buzz([120, 60, 200])
       break
@@ -332,7 +393,14 @@ function roomEvent(e: SessionEvent): void {
       sound.play('back', 0.6, 0)
       break
     case 'killed':
-      game.celebrate('Ausgeschaltet', room.session.rival?.kills === 0)
+      {
+        const s = room.session
+        const first = s.players.every((p) => p.id === s.me || p.kills === 0)
+        game.celebrate(s.standings.length > 2 ? `${s.nameOf(e.victim)} ausgeschaltet` : 'Ausgeschaltet', first, e.victim)
+      }
+      break
+    case 'feed':
+      hud.news(`${room.session.nameOf(e.by)} hat ${room.session.nameOf(e.victim)} erwischt`)
       break
     case 'incoming':
       hud.say('Feuerball! Weg da!', Math.max(700, e.ms))
@@ -343,7 +411,8 @@ function roomEvent(e: SessionEvent): void {
       sound.play('back', 0.5, 0)
       break
     case 'left':
-      room.trouble = 'Der Gegner hat den Raum verlassen.'
+      room.trouble = `${e.name} hat den Raum verlassen.`
+      hud.news(room.trouble)
       break
     case 'over':
       roomOver(e.reason, room.session)
@@ -353,9 +422,10 @@ function roomEvent(e: SessionEvent): void {
 
 function roomOver(reason: Extract<SessionEvent, { type: 'over' }>['reason'], s: Session): void {
   const text = {
-    full: 'In diesem Raum sind schon zwei Leute.',
-    version: 'Ihr habt verschiedene Versionen. Ladet beide die Seite neu.',
-    hostLeft: 'Der andere hat den Raum geschlossen.',
+    full: 'Der Raum ist voll, mehr als 6 Leute gehen nicht.',
+    busy: 'Die Runde läuft schon. Danach kannst du mitspielen.',
+    version: 'Ihr habt verschiedene Versionen. Ladet alle die Seite neu.',
+    hostLeft: 'Der Host hat den Raum geschlossen.',
     lost: 'Die Verbindung kam nicht zurück.',
   }[reason]
   closeRoom()
@@ -363,9 +433,10 @@ function roomOver(reason: Extract<SessionEvent, { type: 'over' }>['reason'], s: 
   game?.pause()
   document.body.classList.remove('playing')
   const card = el('div', 'card', `<h2>Raum geschlossen</h2><p>${text}</p>`)
-  if (s.round) card.append(scoreTable(s.self, s.lastRival))
-  if (reason === 'lost') card.append(button('primary', 'Nochmal verbinden', openRoom))
-  card.append(button(reason === 'lost' ? '' : 'primary', 'Zum Start', leaveRoom))
+  if (s.standings.length) card.append(scoreBoard(s))
+  const again = reason === 'lost' || reason === 'busy'
+  if (again) card.append(button('primary', 'Nochmal verbinden', openRoom))
+  card.append(button(again ? '' : 'primary', 'Zum Start', leaveRoom))
   show('dim', card)
 }
 

@@ -1,13 +1,23 @@
 import type { Zone } from '../combat/hit'
 import { WEAPONS, type WeaponId } from '../combat/weapons'
+import { readLook, type Look } from '../detect/look'
 
 /** Ändert sich das Format, hochzählen: Alte und neue Seiten spielen dann nicht zusammen. */
-export const PROTOCOL = 1
+export const PROTOCOL = 2
 
 export type Phase = 'lobby' | 'countdown' | 'running' | 'results'
 
+/** ffa = jeder gegen jeden */
+export type Mode = 'ffa' | 'teams'
+
 export interface PlayerInfo {
   id: string
+  name: string
+  team: number
+  /** Wie oft gescannt, 0 = noch nie */
+  look: number
+  /** War in der letzten Runde dabei */
+  played: boolean
   ready: boolean
   online: boolean
   kills: number
@@ -18,18 +28,25 @@ export interface PlayerInfo {
 
 export interface Snapshot {
   phase: Phase
+  mode: Mode
   /** Restliche ms im Countdown bzw. in der Runde */
   left: number
   minutes: number
   round: number
   paused: boolean
+  /** Abschüsse je Team, auch von Leuten, die schon weg sind */
+  teams: [number, number]
   players: PlayerInfo[]
 }
 
 /** Im Kanal laufen nur diese Spieldaten, nie Kamerabilder. */
 export type Message =
-  | { t: 'hello'; v: number; id: string }
-  | { t: 'refuse'; why: 'full' | 'version' }
+  | { t: 'hello'; v: number; id: string; name: string }
+  | { t: 'refuse'; why: 'full' | 'version' | 'busy' }
+  | { t: 'name'; id: string; name: string }
+  | { t: 'team'; id: string; team: number }
+  /** Farben der Kleidung von Spieler id, gescannt von irgendwem im Raum */
+  | { t: 'look'; id: string; look: Look }
   | { t: 'snap'; s: Snapshot }
   | { t: 'ready'; id: string; ready: boolean }
   | { t: 'beat'; id: string; hp: number; alive: boolean; safe: boolean; shots: number; hits: number; round: number }
@@ -40,6 +57,7 @@ export type Message =
 
 const isId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 40
 const num = (v: unknown, lo: number, hi: number): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null)
+const str = (v: unknown): string => (typeof v === 'string' ? v.slice(0, 40) : '')
 const isWeapon = (v: unknown): v is WeaponId => typeof v === 'string' && Object.hasOwn(WEAPONS, v)
 const PHASES: unknown[] = ['lobby', 'countdown', 'running', 'results'] satisfies Phase[]
 
@@ -49,9 +67,17 @@ export function readMessage(raw: unknown): Message | null {
   const m = raw as Record<string, unknown>
   switch (m.t) {
     case 'hello':
-      return isId(m.id) && typeof m.v === 'number' ? { t: 'hello', v: m.v, id: m.id } : null
+      return isId(m.id) && typeof m.v === 'number' ? { t: 'hello', v: m.v, id: m.id, name: str(m.name) } : null
     case 'refuse':
-      return { t: 'refuse', why: m.why === 'full' ? 'full' : 'version' }
+      return { t: 'refuse', why: m.why === 'full' || m.why === 'busy' ? m.why : 'version' }
+    case 'name':
+      return isId(m.id) ? { t: 'name', id: m.id, name: str(m.name) } : null
+    case 'team':
+      return isId(m.id) && (m.team === 0 || m.team === 1) ? { t: 'team', id: m.id, team: m.team } : null
+    case 'look': {
+      const look = readLook(m.look)
+      return isId(m.id) && look ? { t: 'look', id: m.id, look } : null
+    }
     case 'ready':
       return isId(m.id) ? { t: 'ready', id: m.id, ready: m.ready === true } : null
     case 'leave':
@@ -97,7 +123,8 @@ function readSnapshot(raw: unknown): Snapshot | null {
   for (const p of s.players.slice(0, 12) as Record<string, unknown>[]) {
     if (typeof p !== 'object' || p === null || !isId(p.id)) return null
     const n = (v: unknown) => num(v, 0, 1e5) ?? 0
-    players.push({ id: p.id, ready: p.ready === true, online: p.online === true, kills: n(p.kills), deaths: n(p.deaths), shots: n(p.shots), hits: n(p.hits) })
+    players.push({ id: p.id, name: str(p.name), team: p.team === 1 ? 1 : 0, look: n(p.look), played: p.played === true, ready: p.ready === true, online: p.online === true, kills: n(p.kills), deaths: n(p.deaths), shots: n(p.shots), hits: n(p.hits) })
   }
-  return { phase: s.phase as Phase, left, minutes, round, paused: s.paused === true, players }
+  const kills = Array.isArray(s.teams) ? s.teams : []
+  return { phase: s.phase as Phase, mode: s.mode === 'teams' ? 'teams' : 'ffa', left, minutes, round, paused: s.paused === true, teams: [num(kills[0], 0, 1e5) ?? 0, num(kills[1], 0, 1e5) ?? 0], players }
 }

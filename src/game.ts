@@ -3,14 +3,16 @@ import type { Camera } from './camera'
 import { Arsenal } from './combat/arsenal'
 import { degToUnits, estimateDistance, type PersonBox } from './combat/geometry'
 import { personAt, resolveFireball, resolveShot, type HitResult, type Zone } from './combat/hit'
+import { Identifier } from './combat/identify'
 import { WEAPONS, WEAPON_ORDER, type WeaponId } from './combat/weapons'
 import { Streak } from './combat/streak'
 import { CropPlanner } from './detect/crop'
+import { LookReader } from './detect/look'
 import { Tracker } from './detect/tracker'
-import type { Crop, Detector } from './detect/types'
+import type { Crop, Detection, Detector } from './detect/types'
 import type { Motion } from './motion'
 import type { Stage } from './render/stage'
-import type { Rules } from './rules'
+import { ANYONE, type Rules } from './rules'
 import { DebugView, Rate } from './ui/debug'
 import { Hud } from './ui/hud'
 
@@ -18,15 +20,20 @@ import { Hud } from './ui/hud'
 const DETECT_INTERVAL_MS = 1000 / 16
 /** So oft schaut sich die Waffe die Umgebung für ihre Spiegelungen an */
 const SURROUND_MS = 700
+/** So oft werden die Farben der Kleidung gelesen */
+const LOOK_MS = 110
 /** Ohne Worker hält jede Erkennung das Bild an, dann nur so oft wie nötig */
 const DETECT_BLOCKING_MS = 1000 / 11
 
-/** Verbindet Kamera, Erkennung, Kampflogik und Anzeige. Die Regeln (Solo oder Duell) kommen von außen. */
+/** Verbindet Kamera, Erkennung, Kampflogik und Anzeige. Die Regeln (Solo oder mit anderen) kommen von außen. */
 export class Game {
   readonly hud: Hud
   readonly debug = new DebugView()
   private arsenal = new Arsenal()
   private tracker = new Tracker()
+  private identifier = new Identifier()
+  private reader = new LookReader()
+  private lookedAt = 0
   private planner = new CropPlanner()
   private wasArmed = true
   private fireball: { at: number; charge: number } | null = null
@@ -85,6 +92,7 @@ export class Game {
     this.sound.stopPending()
     this.sound.fireLevel(0)
     this.tracker.clear()
+    this.identifier.clear()
   }
 
   /** Neue Runde oder Wiedereinstieg */
@@ -139,6 +147,7 @@ export class Game {
     this.updateTarget(now, people)
 
     const aimed = personAt(people, { x: 0, y: 0 })
+    const target = aimed && this.who(aimed.box)
     const a = this.arsenal
     const reload = a.reloading ? Math.max(0.001, a.reloadProgress(now)) : 0
     this.stage.charge(a.chargeLevel(now), 1 - a.cooldown('fireball', now))
@@ -156,7 +165,8 @@ export class Game {
       aim: aimed?.zone ?? null,
       distance: aimed ? estimateDistance(aimed.box) : null,
       scoped: a.zoomed,
-      target: this.rules.target,
+      target: aimed ? this.rules.state(target) : 'up',
+      label: aimed ? this.rules.name(target) : '',
       armed,
       status: this.rules.status(now),
     })
@@ -165,7 +175,7 @@ export class Game {
     if (this.debugOn) {
       this.debug.extra = `Erkennung: ${this.detector.label}, Kamera: ${this.camera.info}, Schärfe: ${this.stage.pixelRatio.toFixed(2)}${this.detector.trouble ? `\nHinweis: ${this.detector.trouble}` : ''}`
       this.debug.frame(now, fps, this.detections.get(now), this.latency, people, aimed?.zone ?? null, aimed?.box ?? null)
-      this.debug.draw(innerWidth, innerHeight, this.unitPx, people, this.crop)
+      this.debug.draw(innerWidth, innerHeight, this.unitPx, people, this.crop, (id) => this.explain(id))
     }
     this.guardFps(now, fps)
   }
@@ -212,8 +222,34 @@ export class Game {
         this.detections.add(t)
         this.debug.detected()
         this.tracker.update(d, w, h)
+        this.identify(d)
       })
       .catch((e) => console.warn('Erkennung:', e))
+  }
+
+  /** Farben der Kleidung lesen und merken, wer welche Person im Bild ist */
+  private identify(d: Detection): void {
+    const suspects = this.rules.suspects
+    if (!suspects || !d.image || d.time - this.lookedAt < LOOK_MS) return
+    this.lookedAt = d.time
+    // Wer nah am Fadenkreuz ist, zuerst. Verdeckte Personen auslassen, sonst mischen sich die Farben.
+    const all = this.tracker.people(d.time)
+    const clear = all.filter((p) => !all.some((o) => o !== p && o.h > p.h && covers(o, p))).sort((a, b) => fromCenter(a) - fromCenter(b)).slice(0, 4)
+    if (!clear.length) return
+    this.reader.read(d.image, d.crop, clear).forEach((s, i) => s && this.identifier.observe(clear[i].id, s.view, suspects, this.rules.myTeam, d.time))
+  }
+
+  /** Spieler zu einer Person im Bild, null = nicht sicher */
+  private who(box: PersonBox | number): string | null {
+    if (!this.rules.suspects) return ANYONE
+    return this.identifier.who(typeof box === 'number' ? box : box.id)
+  }
+
+  /** Für die Testanzeige: wie gut passt wer? */
+  private explain(track: number): string {
+    const s = this.rules.suspects && this.identifier.scores(track)
+    if (!s) return ''
+    return [...s].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, v]) => `${this.rules.name(id)} ${Math.round(v * 100)}`).join(', ')
   }
 
   private handleEvents(now: number, people: PersonBox[]): void {
@@ -245,7 +281,7 @@ export class Game {
           const seconds = Math.max(0.3, distance / WEAPONS.fireball.fireball!.speed)
           this.fireball = { at: now + seconds * 1000, charge: e.charge }
           this.rules.shot(false)
-          if (aimed) this.rules.warn(seconds * 1000)
+          if (aimed) this.rules.warn(this.who(aimed.box), seconds * 1000)
           this.stage.throwFireball(distance, seconds, e.charge)
           this.sound.fireLevel(0)
           this.sound.play('whoosh', 0.8)
@@ -261,12 +297,18 @@ export class Game {
     this.stage.shot(id, [...r.hits.map((h) => ({ p: h.point, hit: true, distance: h.distance })), ...r.misses.map((p) => ({ p, hit: false, distance: 7 }))], this.arsenal.zoomed)
     this.sound.shot(id)
     buzz(id === 'rifle' ? 14 : id === 'pistol' ? 22 : 45)
-    this.rules.shot(r.hits.length > 0)
+    this.rules.shot(r.hits.some((h) => this.counts(h)))
     for (const h of r.hits) this.applyHit(h, id)
   }
 
+  /** Trifft jemanden, der als Ziel gilt (nicht das eigene Team, nicht unbekannt) */
+  private counts(h: HitResult): boolean {
+    const s = this.rules.state(this.who(h.targetId))
+    return s !== 'mate' && s !== 'unknown'
+  }
+
   private applyHit(h: HitResult, weapon: WeaponId): void {
-    const result = this.rules.strike(h, weapon)
+    const result = this.rules.strike(this.who(h.targetId), h, weapon)
     if (result === 'nothing') return
     const killed = result === 'kill'
     this.number(h.point.x, h.point.y, h.damage, h.zone)
@@ -285,7 +327,7 @@ export class Game {
     this.sound.play('explosion', 1)
     buzz([60, 30, 40])
     if (!hit) return
-    this.rules.lateHit()
+    if (this.counts(hit)) this.rules.lateHit()
     this.applyHit(hit, 'fireball')
   }
 
@@ -295,18 +337,20 @@ export class Game {
       if (e.type === 'kill') this.celebrate(e.text)
       else if (near) this.number(near.x + near.w / 2, near.y + near.h * 0.3, e.damage, 'burn')
     }
-    if (this.rules.burning && near) this.stage.burnOn(near)
+    const fire = nearest(people.filter((p) => this.rules.burning(this.who(p))))
+    if (fire) this.stage.burnOn(fire)
   }
 
-  /** Abschuss anzeigen (im Duell erst, wenn der andere ihn bestätigt). first = der erste dieser Runde */
-  celebrate(reason: string, first = false): void {
+  /** Abschuss anzeigen (mit anderen erst, wenn der Getroffene ihn bestätigt). first = der erste dieser Runde */
+  celebrate(reason: string, first = false, victim: string | null = null): void {
     const now = performance.now()
     const call = this.streak.kill(now, first)
     this.hud.announce(call?.text ?? reason, call ? reason : '', call?.level ?? 1)
     this.sound.play('kill', 0.5, 0)
     this.sound.play(`sting${(call?.level ?? 1) as 1 | 2 | 3 | 4}`, call ? 0.75 : 0.45, 0)
     buzz([40, 40, 80])
-    const near = nearest(this.tracker.people(now))
+    const people = this.tracker.people(now)
+    const near = nearest(this.rules.suspects ? people.filter((p) => this.who(p) === victim) : people)
     if (near) this.stage.down(near)
   }
 
@@ -326,11 +370,22 @@ export class Game {
   }
 }
 
+function fromCenter(p: PersonBox): number {
+  return Math.hypot(p.x + p.w / 2, p.y + p.h / 2)
+}
+
+/** Verdeckt a die Mitte von b? */
+function covers(a: PersonBox, b: PersonBox): boolean {
+  const x = b.x + b.w / 2
+  const y = b.y + b.h * 0.4
+  return x > a.x && x < a.x + a.w && y > a.y && y < a.y + a.h
+}
+
 function nearest(people: PersonBox[]): PersonBox | null {
   let best: PersonBox | null = null
   let dist = Infinity
   for (const p of people) {
-    const d = Math.hypot(p.x + p.w / 2, p.y + p.h / 2)
+    const d = fromCenter(p)
     if (d < dist) {
       dist = d
       best = p

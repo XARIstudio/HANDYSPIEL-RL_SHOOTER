@@ -23,7 +23,7 @@ export async function createCore(a: CoreAssets, canvas?: HTMLCanvasElement | Off
       runningMode: 'VIDEO',
       categoryAllowlist: ['person'],
       scoreThreshold: 0.25,
-      maxResults: 6,
+      maxResults: 8,
     },
   )
 }

@@ -17,6 +17,8 @@ export interface Detection {
   time: number
   crop: Crop
   boxes: RawBox[]
+  /** Das Bild dazu, gültig bis zur nächsten Erkennung. Für die Farben der Kleidung. */
+  image?: HTMLCanvasElement
 }
 
 /** Austauschbare Personenerkennung: MediaPipe im Spiel, Mock im Test. */

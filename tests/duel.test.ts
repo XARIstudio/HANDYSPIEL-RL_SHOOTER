@@ -62,14 +62,6 @@ describe('Lobby', () => {
     expect(b.left()).toBeGreaterThan(COUNTDOWN_MS - 500)
   })
 
-  it('ein Dritter wird abgewiesen', () => {
-    const c = new Session(CEM, net.createGuest(), () => now)
-    c.tick()
-    net.flush()
-    expect(c.takeEvents()).toContainEqual({ type: 'over', reason: 'full' })
-    expect(a.players).toHaveLength(2)
-  })
-
   it('Rundenlänge bestimmt der Host', () => {
     a.setMinutes(3)
     a.setMinutes(99)
@@ -82,7 +74,6 @@ describe('Lobby', () => {
     net.flush()
     run(200, a)
     expect(a.rival).toBeUndefined()
-    expect(a.lastRival?.id).toBe(BEN)
     expect(a.players).toHaveLength(1)
     const c = new Session(CEM, net.createGuest(), () => now)
     c.tick()
@@ -94,43 +85,43 @@ describe('Lobby', () => {
 describe('Runde', () => {
   it('Treffer ziehen beim anderen Leben ab, in beide Richtungen', () => {
     startRound()
-    b.strike('pistol', 'body', 20)
-    a.strike('rifle', 'head', 18)
+    b.strike(ANNA, 'pistol', 'body', 20)
+    a.strike(BEN, 'rifle', 'head', 18)
     run(200)
     expect([a.life.hp, b.life.hp]).toEqual([80, 82])
   })
 
   it('vor dem Start zählt nichts', () => {
-    b.strike('sniper', 'body', 75)
+    b.strike(ANNA, 'sniper', 'body', 75)
     run(200)
     expect(a.life.hp).toBe(100)
   })
 
   it('Abschuss: Punkte, Meldung, Wiedereinstieg, Schutz', () => {
     startRound()
-    b.strike('sniper', 'head', 150)
+    b.strike(ANNA, 'sniper', 'head', 150)
     run(200)
     expect(a.life.alive).toBe(false)
     expect(a.armed).toBe(false)
-    expect(b.rivalState()).toBe('down')
+    expect(b.state(ANNA)).toBe('down')
     expect(kinds(log.b).filter((k) => k === 'killed')).toHaveLength(1)
     for (const s of [a, b]) expect(s.players.map((p) => [p.kills, p.deaths])).toEqual([[0, 1], [1, 0]])
     run(RESPAWN_MS)
     expect(a.life.alive).toBe(true)
     expect(a.life.hp).toBe(100)
-    expect(b.rivalState()).toBe('safe')
-    b.strike('sniper', 'head', 150)
+    expect(b.state(ANNA)).toBe('safe')
+    b.strike(ANNA, 'sniper', 'head', 150)
     run(200)
     expect(a.life.hp).toBe(100)
     run(SAFE_MS)
-    b.strike('pistol', 'body', 20)
+    b.strike(ANNA, 'pistol', 'body', 20)
     run(200)
     expect(a.life.hp).toBe(80)
   })
 
   it('Host trifft Gast: Punkte landen beim Host', () => {
     startRound()
-    a.strike('sniper', 'head', 150)
+    a.strike(BEN, 'sniper', 'head', 150)
     run(200)
     expect(b.players.map((p) => [p.kills, p.deaths])).toEqual([[1, 0], [0, 1]])
     expect(kinds(log.a)).toContain('killed')
@@ -138,8 +129,8 @@ describe('Runde', () => {
 
   it('Feuerball: Vorwarnung, dann Brand, Abschuss zählt für den Werfer', () => {
     startRound()
-    a.warn(600)
-    a.strike('fireball', 'body', 88)
+    a.warn(BEN, 600)
+    a.strike(BEN, 'fireball', 'body', 88)
     run(200)
     expect(log.b).toContainEqual({ type: 'incoming', ms: 600 })
     expect(b.life.hp).toBe(12)
@@ -153,7 +144,7 @@ describe('Runde', () => {
     startRound()
     b.countShot(true)
     b.countShot(false)
-    b.strike('sniper', 'head', 150)
+    b.strike(ANNA, 'sniper', 'head', 150)
     run(3 * 60_000)
     expect([a.phase, b.phase]).toEqual(['results', 'results'])
     expect(a.rival).toMatchObject({ kills: 1, shots: 2, hits: 1 })
@@ -175,7 +166,7 @@ describe('Runde', () => {
 describe('Verbindung weg', () => {
   it('Runde pausiert, danach geht es mit gleichem Stand weiter', () => {
     startRound()
-    b.strike('sniper', 'head', 150)
+    b.strike(ANNA, 'sniper', 'head', 150)
     run(RESPAWN_MS + 500)
     const before = a.left()
     net.cut()
@@ -198,13 +189,13 @@ describe('Verbindung weg', () => {
 
   it('Seite neu geladen: gleicher Spieler, Stand bleibt, Treffer zählen weiter', () => {
     startRound()
-    b.strike('pistol', 'body', 20)
+    b.strike(ANNA, 'pistol', 'body', 20)
     run(200)
     net.down(guest)
     b = new Session(BEN, net.createGuest(), () => now)
     run(500)
     expect(b.phase).toBe('running')
-    b.strike('pistol', 'body', 20)
+    b.strike(ANNA, 'pistol', 'body', 20)
     run(200)
     expect(a.life.hp).toBe(60)
   })

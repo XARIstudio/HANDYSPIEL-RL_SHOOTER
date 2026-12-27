@@ -95,7 +95,7 @@ export class DebugView {
     if (this.current && performance.now() >= this.current.start) this.current.detections++
   }
 
-  draw(w: number, h: number, unitPx: number, people: PersonBox[], crop: Crop | null): void {
+  draw(w: number, h: number, unitPx: number, people: PersonBox[], crop: Crop | null, explain: (id: number) => string = () => ''): void {
     const c = this.canvas
     if (c.width !== w || c.height !== h) {
       c.width = w
@@ -123,6 +123,7 @@ export class DebugView {
       }
       g.fillStyle = '#f2efe8'
       g.fillText(`#${b.id}  ${Math.round(b.score * 100)} %  ${estimateDistance(b).toFixed(1)} m`, X(b.x) + 4, Y(b.y + b.h) - 5)
+      g.fillText(explain(b.id), X(b.x) + 4, Y(b.y + b.h) + 14)
     }
   }
 

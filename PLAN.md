@@ -4,7 +4,7 @@ Lasertag mit dem Handy. Die Kamera zeigt die echte Umgebung, darüber liegt eine
 realistische Waffe. Wer den Freund im Fadenkreuz hat und abdrückt, trifft ihn,
 und auf dessen Handy kommt der Treffer an.
 
-Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **Etappe 2 ist mit zwei Handys getestet und läuft.** **Etappe 3 ist gebaut und wartet auf den Test.** Etappe 4 erst danach.
+Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **Etappe 2 ist mit zwei Handys getestet und läuft.** **Etappe 3 ist getestet und läuft.** **Etappe 4 ist gebaut und wartet auf den Test mit mindestens drei Handys.** Etappe 5 erst danach.
 
 ## Entschieden (27.12.2026)
 
@@ -15,11 +15,12 @@ Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **E
 | Haltung | **Querformat**, Handy quer in beiden Händen |
 | Waffenmodelle | Eigene Modelle, mit Blender per Skript gebaut (`blender/`). Ziel ist extrem realistisch |
 | Erste Version | Nur 1 gegen 1 |
+| Ab 3 Spielern | Jeder gegen jeden oder 2 Teams, bis 6 Leute. Kleidung wird vor der Runde gescannt. Zu zweit geht es weiter ohne Scan |
 | Verbindung | Über einen Online-Dienst mit Raumcode, auch mit mobilen Daten |
 | Sieg | Meiste Abschüsse auf Zeit, mit Wiedereinstieg |
 | Waffen | Pistole, Sturmgewehr, Schrotflinte, Scharfschützengewehr, Feuerball. Je Typ ein Modell |
 | Reihenfolge | Erst alle Etappen der Reihe nach, dass es funktioniert. Danach Stück für Stück alles top ausarbeiten: Grafik mit Blender, Rückstoß, Sounds, Effekte |
-| Später | 3 bis 6 Spieler, alle gegen alle oder 2 Teams, dann Modi wie Capture the Flag |
+| Später | Modi wie Capture the Flag |
 
 Das Beispielvideo (Instagram-Reel) konnte beim Planen nicht geöffnet werden.
 Kommen Screenshots oder eine Aufnahme nach, dann vor Etappe 3 damit abgleichen.
@@ -28,7 +29,7 @@ Kommen Screenshots oder eine Aufnahme nach, dann vor Etappe 3 damit abgleichen.
 
 1. Startbildschirm: „Raum erstellen“, „Beitreten“, „Solo testen“.
 2. Host bekommt einen 5-stelligen Code, dazu QR-Code und Link zum Teilen.
-3. Beide erlauben die Kamera, sehen „Verbunden“ und tippen auf „Bereit“.
+3. Alle erlauben die Kamera. Der Host wählt Modus und Zeit. Ab drei Leuten: auf einen Namen tippen und die Kleidung scannen (5 Sekunden, einmal umdrehen). Dann tippen alle auf „Bereit“.
 4. Countdown 10 Sekunden zum Verteilen, dann Runde (3, 5 oder 10 Minuten, Standard 5).
 5. Leben auf 0: 4 Sekunden raus, danach 2 Sekunden unverwundbar.
 6. Ende: Abschüsse, Tode, Trefferquote, „Revanche“.
@@ -72,11 +73,11 @@ Kopftreffer zählen doppelt, außer beim Feuerball. Werte nach echten Tests anpa
 src/
   main.ts            Start und Bildschirmwechsel
   camera.ts          Kamera, Zoom, Wake Lock
-  detect/            Detector-Interface, MediaPipe, Mock für Tests
-  combat/            weapons.ts, Trefferlogik, Leben (reine Logik, testbar)
+  detect/            Detector-Interface, MediaPipe, Mock für Tests, look.ts (Farben der Kleidung)
+  combat/            weapons.ts, Trefferlogik, Leben, identify.ts (wer ist das?)
   net/               Transport-Interface, PeerJS, Mock, Nachrichten
   render/            Waffen, Mündungsfeuer, Feuerball, Treffereffekte
-  ui/                Start, Lobby, HUD, Ergebnis
+  ui/                Start, Lobby, Scan, HUD, Ergebnis
   audio.ts           Ton
   motion.ts          Bewegungssensor
   assets/            Fertige Modelle, Effekte, Töne (nicht von Hand ändern)
@@ -108,12 +109,23 @@ Auswurf stehen in `render/models.ts`. Zeiten für Durchladen und Nachladen stehe
 - Deckung klappt von selbst: Wer nicht zu sehen ist, wird nicht getroffen.
 - Bei 1 gegen 1 gilt jede erkannte Person als Gegner. Also ohne Zuschauer im Bild spielen.
 
+### Wer wurde getroffen? (ab 3 Spielern)
+
+- `detect/look.ts` misst die Farbverteilung von Oberteil und Hose aus dem Bild, auf dem gerade erkannt wurde. Der Scan fasst bis zu 4 Ansichten (vorne, hinten, Seite) zusammen. An die anderen Handys gehen nur diese Zahlen, nie ein Bild.
+- `combat/identify.ts` vergleicht jede verfolgte Person über mehrere Bilder mit allen Mitspielern. Unter `MIN_SCORE` ist es ein Fremder, liegt der Zweite näher als `MARGIN`, ist es unsicher. Beides = kein Treffer, das Fadenkreuz zeigt „unsicher“.
+- Teams: Klar sein muss nur, welches Team es ist. Eigenes Team ist geschützt, das Fadenkreuz wird grün.
+- Die Lobby warnt, wenn zwei Leute sich zu ähnlich sehen (`TWINS`).
+- Die Testanzeige zeigt unter jeder Box, wie gut wer passt (0 bis 100). Damit lassen sich die drei Werte nach echten Runden nachstellen.
+- Geprüft bisher nur mit gerechneten Farben und einem Foto mit echten Menschen in verschiedenem Licht. Schwierig: alle in dunklen Jacken, Scan drinnen und Spiel draußen.
+
 ### Netzwerk
 
 - Der Schütze meldet `hit`. Der Getroffene zieht sich das Leben ab und meldet `beat` (Lebenszeichen mit Leben und Zählern) und `death` zurück. Alle Nachrichten stehen in `src/net/messages.ts`, dort wird auch geprüft, was hereinkommt. Ändert sich das Format, `PROTOCOL` hochzählen. Doppelte `id` ignorieren.
 - Der Host führt Uhr und Punktestand und schickt beides jede Sekunde.
-- Verbindung weg: 15 Sekunden Wiederverbinden versuchen, Runde pausiert.
-- Von Anfang an mit Spieler-IDs und Liste arbeiten, nicht mit „ich/der andere“. Später verteilt der Host an alle.
+- Verbindung weg: Ist ohne die Person kein Gegner mehr da, pausiert die Runde bis zu 15 Sekunden. Sonst spielen die anderen weiter, der Platz bleibt 60 Sekunden frei.
+- Neu dazukommen geht nur zwischen den Runden.
+- Immer mit Spieler-IDs und Liste arbeiten, nicht mit „ich/der andere“. Der Host verteilt an alle.
+- Namen gibt sich jeder selbst. Sie liegen nur auf dem eigenen Handy und gehen nur an die Leute im Raum.
 - Gäste sprechen nur mit dem Host. Geht der Host, ist der Raum zu. Lädt der Gast neu, kommt er mit seinem Stand zurück.
 - Zum Verbinden sehen der PeerJS-Dienst und der STUN-Server von Google (Standard bei PeerJS) die IP-Adressen der Handys, sonst nichts.
 - Im Kanal laufen nur Spieldaten. **Kamerabilder verlassen das Handy nie.**
@@ -125,7 +137,7 @@ Auswurf stehen in `render/models.ts`. Zeiten für Durchladen und Nachladen stehe
 - iPhone-Safari kann nicht vibrieren: Treffer immer auch mit Bild und Ton zeigen.
 - Kamera-Zoom per Browser ist unzuverlässig, deshalb digital zoomen (Ausschnitt vergrößern).
 - Das kostenlose PeerJS-Relay für schwierige Mobilfunknetze ist ohne Garantie. Im echten Netz testen, sonst Alternative vorschlagen und nachfragen.
-- Das Modell lädt `scripts/fetch-assets.mjs` bei jedem Build und prüft die Prüfsumme. Es liegt nicht im Repo. Ohne echte Personen testen: `?mock=1` (läuft herum) oder `?mock=still`. Erkennung erzwingen: `?ki=cpu` oder `?ki=gpu`.
+- Das Modell lädt `scripts/fetch-assets.mjs` bei jedem Build und prüft die Prüfsumme. Es liegt nicht im Repo. Ohne echte Personen testen: `?mock=1` (läuft herum), `?mock=still` oder `?mock=test` (Personen mit Kleiderfarben aus `rlsPeople`, für den automatischen Test). Erkennung erzwingen: `?ki=cpu` oder `?ki=gpu`.
 - Der Worker für die Erkennung läuft nur im fertigen Build (`npm run build && npm run preview`), mit `npm run dev` ohne Worker.
 - iPhone: Vollbild geht nur über „Zum Home-Bildschirm“. Die Ausrichtungssperre muss aus sein.
 - Erkennung und WASM sind mehrere MB groß: Ladebalken zeigen und cachen.
@@ -168,7 +180,7 @@ Die Testanzeige hat dafür Messknöpfe für 2, 5 und 10 m und „Teilen“.
 - [x] Raumcode, QR-Code, Link teilen, Lobby, Bereit, Countdown
 - [x] Treffer, Leben, Ausscheiden, Wiedereinstieg, Uhr, Punktestand, Ergebnis, Revanche
 - [x] Wiederverbinden
-- [x] Automatischer Test mit zwei Browserfenstern und Mock-Detector: `npm run e2e`, mit `E2E_ECHT=1` über den echten Dienst (braucht ein installiertes Playwright)
+- [x] Automatischer Test mit zwei Browserfenstern (seit Etappe 4 auch mit drei) und Mock-Detector: `npm run e2e`, mit `E2E_ECHT=1` über den echten Dienst (braucht ein installiertes Playwright)
 - [x] Runde mit zwei echten Handys gespielt (27.12.2026): läuft
 - [ ] Runde, bei der beide mobile Daten benutzen (nicht einzeln bestätigt)
 
@@ -181,15 +193,22 @@ im WLAN und einmal beide mit mobilen Daten.
 - [x] Bessere Animationen (Durchladen, Magazinwechsel, Hülsen), Blut-freie Treffereffekte auf der Person
 - [x] Feuerball mit Glut, Rauch, Explosion und Lichtschein
 - [x] Ansagen („Doppelabschuss“, Serien), Installieren als App
-- [ ] Test am echten Handy: Bilder pro Sekunde, Klang, Rückstoß
+- [x] Test am echten Handy (27.12.2026): läuft. Zu Bildern pro Sekunde und Klang gab es keine Einzelheiten
 - [ ] Balancing nach echten Runden (Werte sind noch die Startwerte, Rückmeldung fehlt)
 
 Ideen zum Ausarbeiten danach: Hände mit Handschuhen an der Waffe, Aufnahmen echter
 Schüsse mit freier Lizenz, Treffer als Umriss der Person statt an einem Punkt.
 
 ### Etappe 4: 3 bis 6 Spieler
-- [ ] Alle gegen alle und 2 Teams
-- [ ] Erkennen, wer getroffen wurde: Farbe des Oberteils in der Lobby scannen, bei Teams zwei klare Farben. Unsicher = kein Treffer
+- [x] Räume bis 6 Leute, Namen, jeder gegen jeden und 2 Teams
+- [x] Kleidung in der Lobby scannen, Warnung bei zu ähnlicher Kleidung
+- [x] Erkennen, wer getroffen wurde. Unsicher = kein Treffer
+- [x] Runde läuft weiter, wenn jemand geht oder die Verbindung verliert
+- [x] Meldungen „wer hat wen erwischt“, Rangliste, Teamstand
+- [ ] Test mit mindestens drei echten Handys: Erkennt das Handy die richtigen Leute?
+
+**Fertig, wenn:** Drei oder mehr Leute eine Runde spielen und Treffer bei der richtigen
+Person ankommen.
 
 ### Etappe 5: Modi und Attacken
 - [ ] Capture the Flag (ein Handy oder ausgedruckter QR-Code als Flagge)

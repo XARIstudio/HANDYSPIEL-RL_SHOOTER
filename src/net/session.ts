@@ -1,8 +1,9 @@
 import type { Zone } from '../combat/hit'
 import { Life, type LifeEvent } from '../combat/life'
 import type { WeaponId } from '../combat/weapons'
-import { Match, REJOIN_MS } from './match'
-import { PROTOCOL, readMessage, type Message, type Phase, type PlayerInfo, type Snapshot } from './messages'
+import type { Look } from '../detect/look'
+import { AWAY_MS, Match, REJOIN_MS } from './match'
+import { PROTOCOL, readMessage, type Message, type Mode, type Phase, type PlayerInfo, type Snapshot } from './messages'
 import type { Transport } from './transport'
 
 const BEAT_MS = 1000
@@ -15,10 +16,12 @@ export type SessionEvent =
   | { type: 'phase'; phase: Phase; from: Phase }
   | { type: 'killed'; victim: string; weapon: WeaponId }
   | { type: 'incoming'; ms: number }
+  /** Jemand anderes hat jemanden ausgeschaltet */
+  | { type: 'feed'; by: string; victim: string }
   | { type: 'joined' }
-  | { type: 'left' }
+  | { type: 'left'; name: string }
   /** Endgültig vorbei */
-  | { type: 'over'; reason: 'full' | 'version' | 'hostLeft' | 'lost' }
+  | { type: 'over'; reason: 'full' | 'busy' | 'version' | 'hostLeft' | 'lost' }
 
 interface Remote {
   hp: number
@@ -26,15 +29,19 @@ interface Remote {
   safe: boolean
 }
 
+export type State = 'up' | 'down' | 'safe'
+
 /** Ein Raum aus Sicht dieses Handys: Verbindung, Runde, eigenes Leben. Kennt keinen Bildschirm. */
 export class Session {
   readonly life = new Life()
-  /** Letzter bekannter Stand des Gegners, bleibt fürs Ergebnis, wenn er geht */
-  lastRival: PlayerInfo | undefined
+  /** Aussehen aller Spieler. Bleibt beim Host auch, wenn jemand kurz weg ist. */
+  readonly looks = new Map<string, Look>()
+  /** Letzter bekannter Stand aller, die in dieser Runde dabei waren, auch wenn sie gegangen sind */
+  private roster = new Map<string, PlayerInfo>()
   shots = 0
   hits = 0
   private match: Match | null = null
-  private snap: Snapshot = { phase: 'lobby', left: 0, minutes: 5, round: 0, paused: false, players: [] }
+  private snap: Snapshot = { phase: 'lobby', mode: 'ffa', left: 0, minutes: 5, round: 0, paused: false, teams: [0, 0], players: [] }
   private snapAt = 0
   private events: SessionEvent[] = []
   private remotes = new Map<string, Remote>()
@@ -53,10 +60,11 @@ export class Session {
     readonly me: string,
     private net: Transport,
     private clock: () => number = () => performance.now(),
+    private name = '',
   ) {
     if (net.isHost) {
       this.match = new Match()
-      this.match.join(me)
+      this.match.join(me, name)
       this.publish()
     }
     net.onUp = (l) => this.linkUp(l)
@@ -76,6 +84,14 @@ export class Session {
     return this.snap.round
   }
 
+  get mode(): Mode {
+    return this.snap.mode
+  }
+
+  get teams(): readonly [number, number] {
+    return this.snap.teams
+  }
+
   get minutes(): number {
     return this.snap.minutes
   }
@@ -88,13 +104,31 @@ export class Session {
     return this.snap.players.find((p) => p.id === this.me)
   }
 
-  /** Bei 1 gegen 1 der eine Gegner */
+  /** Zu zweit gibt es genau einen Gegner, sonst undefined */
   get rival(): PlayerInfo | undefined {
-    return this.snap.players.find((p) => p.id !== this.me)
+    const others = this.snap.players.filter((p) => p.id !== this.me)
+    return others.length === 1 ? others[0] : undefined
   }
 
-  rivalState(): 'up' | 'down' | 'safe' {
-    const r = this.rival && this.remotes.get(this.rival.id)
+  /** Name, auch von Leuten, die schon gegangen sind */
+  nameOf(id: string): string {
+    return (this.snap.players.find((p) => p.id === id) ?? this.roster.get(id))?.name ?? 'Jemand'
+  }
+
+  /** Alle aus der laufenden oder letzten Runde */
+  get standings(): PlayerInfo[] {
+    return [...this.roster.values()]
+  }
+
+  isMate(id: string): boolean {
+    const other = this.snap.players.find((p) => p.id === id)
+    return this.mode === 'teams' && other !== undefined && other.team === this.self?.team
+  }
+
+  state(id: string): State {
+    // Wer gerade keine Verbindung hat, kann nicht getroffen werden
+    if (this.snap.players.find((p) => p.id === id)?.online === false) return 'down'
+    const r = this.remotes.get(id)
     return !r ? 'up' : !r.alive ? 'down' : r.safe ? 'safe' : 'up'
   }
 
@@ -111,7 +145,12 @@ export class Session {
 
   /** Wie lange noch gewartet wird, bis die Runde endet */
   waitLeft(): number {
-    return this.downSince === null ? 0 : Math.max(0, REJOIN_MS - (this.clock() - this.downSince))
+    return this.downSince === null ? 0 : Math.max(0, this.patience - (this.clock() - this.downSince))
+  }
+
+  /** Zu dritt oder mehr spielen die anderen weiter, dann darf man länger wegbleiben */
+  private get patience(): number {
+    return this.connected || this.snap.players.length <= 2 ? REJOIN_MS : AWAY_MS
   }
 
   /** Restzeit in ms, zwischen den Meldungen des Hosts weitergerechnet */
@@ -141,6 +180,33 @@ export class Session {
     if (this.match) this.publish()
   }
 
+  setMode(mode: Mode): void {
+    this.match?.setMode(mode)
+    if (this.match) this.publish()
+  }
+
+  /** Eigenes Team, der Host darf alle umstellen */
+  setTeam(id: string, team: number): void {
+    if (this.match) {
+      this.match.setTeam(id, team)
+      this.publish()
+    } else if (id === this.me) this.toHost({ t: 'team', id, team })
+  }
+
+  rename(name: string): void {
+    this.name = name
+    if (this.match) {
+      this.match.rename(this.me, name)
+      this.publish()
+    } else this.toHost({ t: 'name', id: this.me, name })
+  }
+
+  /** Aussehen eines Mitspielers festhalten und an alle geben */
+  setLook(id: string, look: Look): void {
+    if (this.match) this.keepLook(this.match, id, look)
+    else this.toHost({ t: 'look', id, look })
+  }
+
   countShot(hit: boolean): void {
     this.shots++
     if (hit) this.hits++
@@ -151,15 +217,13 @@ export class Session {
   }
 
   /** Treffer melden. Das Leben zieht sich der Getroffene selbst ab. */
-  strike(weapon: WeaponId, zone: Zone, damage: number): void {
-    const r = this.rival
-    if (r && this.armed) this.route({ t: 'hit', to: r.id, id: this.nextId(), by: this.me, weapon, zone, damage })
+  strike(to: string, weapon: WeaponId, zone: Zone, damage: number): void {
+    if (this.armed && !this.isMate(to)) this.route({ t: 'hit', to, id: this.nextId(), by: this.me, weapon, zone, damage })
   }
 
   /** Vorwarnung: Feuerball ist unterwegs */
-  warn(ms: number): void {
-    const r = this.rival
-    if (r && this.armed) this.route({ t: 'incoming', to: r.id, ms })
+  warn(to: string, ms: number): void {
+    if (this.armed && !this.isMate(to)) this.route({ t: 'incoming', to, ms })
   }
 
   tick(): void {
@@ -177,17 +241,18 @@ export class Session {
       }
       const live = this.phase === 'countdown' || this.phase === 'running'
       // Etwas länger als der Host warten, damit der das Ende bestimmt
-      if (live && this.downSince !== null && now - this.downSince > REJOIN_MS + 2000) return this.end('lost')
+      if (live && this.downSince !== null && now - this.downSince > this.patience + 2000) return this.end('lost')
     }
 
     if (this.match) {
       const before = this.match.phase
       const paused = this.match.paused
-      const count = this.match.snapshot().players.length
+      const names = this.match.snapshot().players
       this.match.tick(now)
       const after = this.match.snapshot()
-      if (after.players.length < count) this.events.push({ type: 'left' })
-      if (before !== after.phase || paused !== after.paused || after.players.length < count) this.publish()
+      const gone = names.filter((p) => !after.players.some((x) => x.id === p.id))
+      for (const p of gone) this.events.push({ type: 'left', name: p.name })
+      if (before !== after.phase || paused !== after.paused || gone.length) this.publish()
       else this.snap = after
       this.downSince = after.paused ? (this.downSince ?? now) : null
     }
@@ -214,7 +279,7 @@ export class Session {
 
   private linkUp(link: string): void {
     this.links.set(link, { player: null, heard: this.clock() })
-    if (!this.isHost) this.net.send(link, { t: 'hello', v: PROTOCOL, id: this.me } satisfies Message)
+    if (!this.isHost) this.net.send(link, { t: 'hello', v: PROTOCOL, id: this.me, name: this.name } satisfies Message)
   }
 
   private linkDown(link: string): void {
@@ -226,8 +291,8 @@ export class Session {
     if (this.match) {
       if (!l.player) return
       if (this.match.phase === 'lobby' || this.match.phase === 'results') {
+        this.events.push({ type: 'left', name: this.nameOf(l.player) })
         this.match.leave(l.player)
-        this.events.push({ type: 'left' })
       } else this.match.lost(l.player, now)
       this.publish()
     } else {
@@ -247,8 +312,8 @@ export class Session {
 
   private asHost(match: Match, link: string, l: { player: string | null }, m: Message): void {
     if (m.t === 'hello') {
-      const why = m.v !== PROTOCOL ? 'version' : m.id === this.me || !match.join(m.id) ? 'full' : null
-      if (why) {
+      const why = m.v !== PROTOCOL ? 'version' : m.id === this.me ? 'full' : match.join(m.id, m.name)
+      if (why !== 'ok') {
         this.net.send(link, { t: 'refuse', why } satisfies Message)
         setTimeout(() => this.net.drop(link), 400)
         return
@@ -261,6 +326,9 @@ export class Session {
         }
       }
       l.player = m.id
+      for (const [id, look] of this.looks) this.net.send(link, { t: 'look', id, look } satisfies Message)
+      // Kam nach einer Pause zurück: der alte Scan gilt noch
+      if (this.looks.has(m.id) && !match.snapshot().players.find((p) => p.id === m.id)?.look) match.scanned(m.id)
       this.events.push({ type: 'joined' })
       this.publish()
       this.beat()
@@ -273,6 +341,17 @@ export class Session {
       case 'ready':
         match.ready(who, m.ready)
         this.publish()
+        break
+      case 'name':
+        match.rename(who, m.name)
+        this.publish()
+        break
+      case 'team':
+        match.setTeam(who, m.team)
+        this.publish()
+        break
+      case 'look':
+        this.keepLook(match, m.id, m.look)
         break
       case 'beat':
         this.remotes.set(who, { hp: m.hp, alive: m.alive, safe: m.safe })
@@ -290,9 +369,9 @@ export class Session {
         break
       case 'leave':
         this.links.delete(link)
+        this.events.push({ type: 'left', name: this.nameOf(who) })
         match.leave(who)
         this.net.drop(link)
-        this.events.push({ type: 'left' })
         this.publish()
         break
     }
@@ -313,10 +392,15 @@ export class Session {
       case 'beat':
         this.remotes.set(m.id, { hp: m.hp, alive: m.alive, safe: m.safe })
         break
+      case 'look':
+        this.looks.set(m.id, m.look)
+        break
       case 'hit':
       case 'incoming':
-      case 'death':
         this.deliver(m)
+        break
+      case 'death':
+        this.sawDeath(m)
         break
       case 'leave':
         // Mitten in der Runde: Stand behalten und Ergebnis zeigen
@@ -330,25 +414,34 @@ export class Session {
   }
 
   /** Nachricht an ihren Empfänger, beim Gast immer über den Host */
-  private route(m: Extract<Message, { to: string }>): void {
+  private route(m: Extract<Message, { t: 'hit' | 'incoming' }>): void {
     if (!this.match) return this.toHost(m)
     if (m.to === this.me) return this.deliver(m)
     for (const [link, l] of this.links) if (l.player === m.to) this.net.send(link, m)
   }
 
-  private deliver(m: Extract<Message, { to: string }>): void {
+  private deliver(m: Extract<Message, { t: 'hit' | 'incoming' }>): void {
     if (m.to !== this.me) return
     if (m.t === 'hit') {
-      if (this.phase !== 'running' || this.paused) return
+      if (this.phase !== 'running' || this.paused || this.isMate(m.by)) return
       this.lifeEvents(this.life.hit(m, this.clock()))
       this.beat()
-    } else if (m.t === 'incoming') {
-      if (this.phase === 'running' && this.life.alive) this.events.push({ type: 'incoming', ms: m.ms })
-    } else {
-      const r = this.remotes.get(m.victim)
-      if (r) r.alive = false
-      this.events.push({ type: 'killed', victim: m.victim, weapon: m.weapon })
-    }
+    } else if (this.phase === 'running' && this.life.alive) this.events.push({ type: 'incoming', ms: m.ms })
+  }
+
+  private sawDeath(m: Extract<Message, { t: 'death' }>): void {
+    const r = this.remotes.get(m.victim)
+    if (r) r.alive = false
+    if (m.by === this.me) this.events.push({ type: 'killed', victim: m.victim, weapon: m.weapon })
+    else if (m.victim !== this.me) this.events.push({ type: 'feed', by: m.by, victim: m.victim })
+  }
+
+  private keepLook(match: Match, id: string, look: Look): void {
+    if (!match.snapshot().players.some((p) => p.id === id)) return
+    this.looks.set(id, look)
+    this.sendAll({ t: 'look', id, look })
+    match.scanned(id)
+    this.publish()
   }
 
   private lifeEvents(list: LifeEvent[]): void {
@@ -365,7 +458,9 @@ export class Session {
 
   private countDeath(m: Extract<Message, { t: 'death' }>): void {
     if (!this.match?.death(m.id, m.victim, m.by, m.round)) return
-    this.route(m)
+    // Alle sollen sehen, wer wen erwischt hat
+    this.sendAll(m)
+    this.sawDeath(m)
     this.publish()
   }
 
@@ -381,7 +476,7 @@ export class Session {
   /** Host: neuen Stand übernehmen und an alle schicken */
   private publish(): void {
     const s = this.match!.snapshot()
-    for (const [link, l] of this.links) if (l.player) this.net.send(link, { t: 'snap', s } satisfies Message)
+    this.sendAll({ t: 'snap', s })
     this.accept(s)
   }
 
@@ -390,13 +485,18 @@ export class Session {
     const newRound = s.round !== this.snap.round
     this.snap = s
     this.snapAt = this.clock()
-    this.lastRival = this.rival ?? this.lastRival
     if (newRound) {
       this.life.reset()
       this.shots = this.hits = 0
       this.remotes.clear()
+      this.roster.clear()
     }
+    for (const p of s.players) if (p.played) this.roster.set(p.id, p)
     if (from !== s.phase) this.events.push({ type: 'phase', phase: s.phase, from })
+  }
+
+  private sendAll(m: Message): void {
+    for (const [link, l] of this.links) if (l.player) this.net.send(link, m)
   }
 
   private relay(from: string, m: Message): void {
