@@ -15,4 +15,8 @@ Komplett eigenständig. Es hat nichts mit XARI Studio, XARI OS oder Kunden zu tu
 ## Das Spiel
 
 - Läuft im Handy-Browser, im Hochformat, mit Touch-Steuerung.
-- Kein Server, keine Datenbank. Spielstände höchstens lokal im Browser.
+- Kein eigener Server, keine Datenbank. Spielstände höchstens lokal im Browser.
+- Ausnahme (von Rene entschieden): ein Online-Dienst, der zwei Handys per
+  Raumcode verbindet. Kamerabilder verlassen das Handy nie.
+- Der komplette Plan mit Etappen steht in [PLAN.md](PLAN.md). Vor jeder Arbeit
+  lesen, danach aktuell halten.
