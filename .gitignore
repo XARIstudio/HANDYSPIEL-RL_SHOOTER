@@ -2,6 +2,8 @@ node_modules/
 dist/
 public/detect/
 *.log
+__pycache__/
+*.blend*
 
 # Nie ins öffentliche Repo
 .env*

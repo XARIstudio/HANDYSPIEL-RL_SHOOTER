@@ -4,9 +4,11 @@ import { Arsenal } from './combat/arsenal'
 import { degToUnits, estimateDistance, type PersonBox } from './combat/geometry'
 import { personAt, resolveFireball, resolveShot, type HitResult, type Zone } from './combat/hit'
 import { WEAPONS, WEAPON_ORDER, type WeaponId } from './combat/weapons'
+import { Streak } from './combat/streak'
 import { CropPlanner } from './detect/crop'
 import { Tracker } from './detect/tracker'
 import type { Crop, Detector } from './detect/types'
+import type { Motion } from './motion'
 import type { Stage } from './render/stage'
 import type { Rules } from './rules'
 import { DebugView, Rate } from './ui/debug'
@@ -14,6 +16,8 @@ import { Hud } from './ui/hud'
 
 /** Höchstens so oft pro Sekunde erkennen, sonst wird das Handy nur heiß */
 const DETECT_INTERVAL_MS = 1000 / 16
+/** So oft schaut sich die Waffe die Umgebung für ihre Spiegelungen an */
+const SURROUND_MS = 700
 /** Ohne Worker hält jede Erkennung das Bild an, dann nur so oft wie nötig */
 const DETECT_BLOCKING_MS = 1000 / 11
 
@@ -37,8 +41,8 @@ export class Game {
   private latency = 0
   private slowSince = 0
   private resumedAt = 0
-  private lumaAt = 0
-  private luma = document.createElement('canvas')
+  private seenAt = 0
+  private streak = new Streak()
   private debugOn = false
 
   constructor(
@@ -46,10 +50,10 @@ export class Game {
     private stage: Stage,
     private detector: Detector,
     private sound: Sound,
+    private motion: Motion,
     public rules: Rules,
     onPause: () => void,
   ) {
-    this.luma.width = this.luma.height = 8
     this.hud = new Hud({
       press: () => {
         if (this.rules.armed) this.arsenal.press(performance.now())
@@ -89,6 +93,16 @@ export class Game {
     this.arsenal.refill()
   }
 
+  newRound(): void {
+    this.streak.reset()
+    this.refill()
+  }
+
+  /** Selbst ausgeschaltet */
+  died(): void {
+    this.streak.died()
+  }
+
   setDebug(on: boolean): void {
     this.debugOn = on
     this.debug.root.hidden = this.debug.canvas.hidden = !on
@@ -122,14 +136,14 @@ export class Game {
     this.arsenal.tick(now)
     this.handleEvents(now, people)
     this.updateFireball(now, people)
-    this.updateTarget(now, people, dt)
+    this.updateTarget(now, people)
 
     const aimed = personAt(people, { x: 0, y: 0 })
     const a = this.arsenal
     const reload = a.reloading ? Math.max(0.001, a.reloadProgress(now)) : 0
     this.stage.charge(a.chargeLevel(now), 1 - a.cooldown('fireball', now))
     if (a.charging) this.sound.fireLevel(0.25 + a.chargeLevel(now) * 0.6)
-    this.stage.update(dt, { reload, empty: a.spec.magazine !== null && a.ammo() === 0, hidden: a.zoomed || !armed })
+    this.stage.update(dt, { reload, empty: a.spec.magazine !== null && a.ammo() === 0, hidden: a.zoomed || !armed, turn: this.motion.step() })
 
     this.hud.update({
       weapon: a.current,
@@ -162,7 +176,11 @@ export class Game {
     const goal = this.arsenal.zoomed ? this.arsenal.spec.zoom : 1
     this.zoom += (goal - this.zoom) * Math.min(1, dt * 18)
     if (Math.abs(goal - this.zoom) < 0.01) this.zoom = goal
-    v.style.transform = this.zoom === 1 ? '' : `scale(${this.zoom.toFixed(3)})`
+    // Rückstoß und Explosionen erschüttern das Bild. Etwas größer zeichnen, damit kein Rand aufblitzt.
+    const s = this.stage.shake
+    const force = Math.max(Math.abs(s.x), Math.abs(s.y))
+    v.style.transform =
+      this.zoom === 1 && force < 0.0004 ? '' : `translate(${(s.x * innerHeight).toFixed(1)}px, ${(s.y * innerHeight).toFixed(1)}px) rotate(${s.r.toFixed(3)}deg) scale(${(this.zoom * (1 + force * 2.6)).toFixed(4)})`
     if (!v.videoWidth) return
     const cover = Math.max(innerWidth / v.videoWidth, innerHeight / v.videoHeight)
     this.unitPx = Math.max(v.videoWidth, v.videoHeight) * cover * this.zoom
@@ -172,9 +190,9 @@ export class Game {
   private look(now: number): void {
     const v = this.camera.video
     if (v.readyState < 2 || v.paused) return
-    if (now - this.lumaAt > 1500) {
-      this.lumaAt = now
-      this.measureLight()
+    if (now - this.seenAt > SURROUND_MS) {
+      this.seenAt = now
+      this.stage.see(v)
     }
     const every = this.detector.blocking ? DETECT_BLOCKING_MS : DETECT_INTERVAL_MS
     if (!this.detector.ready || now - this.lastDetect < every) return
@@ -253,8 +271,8 @@ export class Game {
     const killed = result === 'kill'
     this.number(h.point.x, h.point.y, h.damage, h.zone)
     this.hud.hit(h.zone, killed)
-    this.sound.play(h.zone === 'head' ? 'head' : 'hit', 0.5, 0.02)
-    if (killed) this.celebrate(h.zone === 'head' ? 'Kopftreffer!' : 'Ausgeschaltet')
+    this.sound.play(h.zone === 'head' ? 'head' : 'hit', 0.6, 0.03)
+    if (killed) this.celebrate(h.zone === 'head' ? 'Kopftreffer' : 'Ausgeschaltet')
   }
 
   private updateFireball(now: number, people: PersonBox[]): void {
@@ -271,37 +289,29 @@ export class Game {
     this.applyHit(hit, 'fireball')
   }
 
-  private updateTarget(now: number, people: PersonBox[], dt: number): void {
+  private updateTarget(now: number, people: PersonBox[]): void {
     const near = nearest(people)
     for (const e of this.rules.tick(now)) {
       if (e.type === 'kill') this.celebrate(e.text)
       else if (near) this.number(near.x + near.w / 2, near.y + near.h * 0.3, e.damage, 'burn')
     }
-    if (this.rules.burning && near) this.stage.burnOn(near, dt)
+    if (this.rules.burning && near) this.stage.burnOn(near)
   }
 
-  /** Abschuss anzeigen (im Duell erst, wenn der andere ihn bestätigt) */
-  celebrate(text: string): void {
-    this.hud.say(text)
-    this.sound.play('kill', 0.6, 0)
+  /** Abschuss anzeigen (im Duell erst, wenn der andere ihn bestätigt). first = der erste dieser Runde */
+  celebrate(reason: string, first = false): void {
+    const now = performance.now()
+    const call = this.streak.kill(now, first)
+    this.hud.announce(call?.text ?? reason, call ? reason : '', call?.level ?? 1)
+    this.sound.play('kill', 0.5, 0)
+    this.sound.play(`sting${(call?.level ?? 1) as 1 | 2 | 3 | 4}`, call ? 0.75 : 0.45, 0)
     buzz([40, 40, 80])
+    const near = nearest(this.tracker.people(now))
+    if (near) this.stage.down(near)
   }
 
   private number(x: number, y: number, amount: number, kind: Zone | 'burn'): void {
     this.hud.damage(innerWidth / 2 + x * this.unitPx, innerHeight / 2 + y * this.unitPx, amount, kind)
-  }
-
-  private measureLight(): void {
-    try {
-      const g = this.luma.getContext('2d', { willReadFrequently: true })!
-      g.drawImage(this.camera.video, 0, 0, 8, 8)
-      const d = g.getImageData(0, 0, 8, 8).data
-      let sum = 0
-      for (let i = 0; i < d.length; i += 4) sum += d[i] * 0.3 + d[i + 1] * 0.6 + d[i + 2] * 0.1
-      this.stage.setAmbient(sum / 64 / 255)
-    } catch {
-      // nur Optik
-    }
   }
 
   /** Zu langsam? Dann Schritt für Schritt weniger scharf zeichnen. */

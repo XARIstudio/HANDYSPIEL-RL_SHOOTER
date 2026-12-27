@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf8"><title>lädt</title>
+<!-- Waffen und Effekte ohne Kamera ansehen: npm run dev, dann dev/stage.html?w=rifle&do=shot&t=40
+     do: idle, shot, reload, charge, explode, burn, down, hit   t: Millisekunden danach   bg: outdoor, room, dark -->
+<body style="margin:0;background:#000;overflow:hidden"><canvas id="bg" style="position:absolute;inset:0;width:100%;height:100%"></canvas><canvas id="c" style="position:absolute;inset:0;width:100%;height:100%"></canvas>
+<script type="module">
+import { Stage } from '../src/render/stage.ts'
+import * as THREE from 'three'
+const q = new URLSearchParams(location.search), what = q.get('do') ?? 'idle', w = q.get('w') ?? 'pistol'
+const bg = document.getElementById('bg'), W = (bg.width = innerWidth), H = (bg.height = innerHeight), g = bg.getContext('2d')
+const skies = { outdoor: ['#bcd2ea', '#dfe6e8', '#6d7a4c', '#59683c'], room: ['#cfc7b8', '#b3a996', '#7d6a55', '#5a4a3a'], dark: ['#23262c', '#30302f', '#1c1a18', '#121110'] }[q.get('bg') ?? 'outdoor']
+const l = g.createLinearGradient(0, 0, 0, H); [0, 0.48, 0.52, 1].forEach((p, i) => l.addColorStop(p, skies[i])); g.fillStyle = l; g.fillRect(0, 0, W, H)
+g.fillStyle = 'rgb(90 84 78 / 0.8)'; g.fillRect(W * 0.05, H * 0.2, W * 0.22, H * 0.36); g.fillRect(W * 0.72, H * 0.1, W * 0.2, H * 0.45)
+const box = { x: -0.05, y: -0.12, w: 0.1, h: 0.3 }
+const s = await Stage.create(document.getElementById('c'), () => {})
+window.__s = s; s.unitPx = W; s.resize(W, H)
+// Umrisse einer Person als Größenvergleich
+g.fillStyle = '#3c4654'; g.fillRect(W / 2 + box.x * W, H / 2 + box.y * W + box.h * W * 0.16, box.w * W, box.h * W * 0.84); g.beginPath(); g.arc(W / 2, H / 2 + box.y * W + box.h * W * 0.08, box.h * W * 0.075, 0, 7); g.fill()
+for (let i = 0; i < 6; i++) s.see(bg)
+s.warmUp(); s.select(w)
+const st = { reload: 0, empty: false, hidden: false }, step = (ms, f) => { for (let t = 0; t < ms; t += 8) { f?.(t); s.update(0.008, st) } }
+// Vorlauf nur rechnen, nicht zeichnen
+const r = s.renderer, draw = r.render.bind(r); r.render = (a, b) => a !== s.scene && draw(a, b)
+step(2500)
+const t = Number(q.get('t') ?? 40), at = { x: 0, y: 0 }
+if (what === 'shot') s.shot(w, [{ p: at, hit: q.has('hit'), distance: 5 }], false)
+if (what === 'auto') step(560, (x) => x % 112 === 0 && s.shot(w, [{ p: at, hit: false, distance: 5 }], false))
+if (what === 'explode') s.explode(5, true)
+if (what === 'down') s.down(box)
+if (what === 'throw') (s.charge(1, 1), step(300), s.throwFireball(9, 0.6, 1))
+step(t, (x) => { if (what === 'reload') st.reload = Number(q.get('r') ?? 0.5); if (what === 'charge') s.charge(1, 1); if (what === 'burn') s.burnOn(box) })
+r.render = draw; s.update(0.0001, st)
+document.title = 'ok'
+</script>

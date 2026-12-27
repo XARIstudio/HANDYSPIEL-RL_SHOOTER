@@ -1,10 +1,11 @@
 import * as THREE from 'three'
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { FOV_LONG_DEG, type PersonBox, type Point } from '../combat/geometry'
 import type { WeaponId } from '../combat/weapons'
 import { FireOrb } from './fire'
-import { createMaterials } from './materials'
+import { Flipbooks, type Sprite } from './flipbook'
+import { loadModels, type GunId, type WeaponModel } from './models'
 import { createAtlas, Particles, Tex } from './particles'
+import { Surround } from './surround'
 import { ViewModel } from './viewmodel'
 
 const FOV = 50
@@ -13,11 +14,19 @@ const FX_DEPTH = 6
 const REAL = 2 * Math.tan((FOV_LONG_DEG / 2) * (Math.PI / 180))
 const ORB_HOME = new THREE.Vector3(0.075, -0.115, -0.5)
 
-const FLASH: Record<string, { size: number; alpha: number; smoke: number; light: number }> = {
-  pistol: { size: 0.11, alpha: 0.85, smoke: 2, light: 1 },
-  rifle: { size: 0.14, alpha: 0.62, smoke: 1, light: 0.7 },
-  shotgun: { size: 0.26, alpha: 0.85, smoke: 6, light: 1.5 },
-  sniper: { size: 0.24, alpha: 0.85, smoke: 5, light: 1.4 },
+const FLASH: Record<GunId, { size: number; alpha: number; smoke: number; light: number; star: boolean }> = {
+  pistol: { size: 0.17, alpha: 0.95, smoke: 0.07, light: 1.2, star: false },
+  rifle: { size: 0.24, alpha: 0.85, smoke: 0.06, light: 0.9, star: true },
+  shotgun: { size: 0.38, alpha: 1, smoke: 0.22, light: 2.2, star: false },
+  sniper: { size: 0.46, alpha: 1, smoke: 0.24, light: 2.2, star: true },
+}
+
+/** Hülsen als Umriss (Radius, Höhe) in mm und wie schnell sie fliegen */
+const SHELLS: Record<GunId, { profile: [number, number][]; color: number; metal: number; speed: number }> = {
+  pistol: { profile: [[0, 0], [4.9, 0], [4.9, 1.2], [4.3, 1.6], [4.9, 2.4], [4.8, 19], [4.3, 19], [4.2, 3]], color: 0xc99a4b, metal: 1, speed: 1 },
+  rifle: { profile: [[0, 0], [4.8, 0], [4.8, 1.2], [4.2, 1.6], [4.8, 3], [4.6, 36], [3.3, 39], [3.2, 45], [2.8, 45], [2.8, 38]], color: 0xc4934a, metal: 1, speed: 1.25 },
+  shotgun: { profile: [[0, 0], [11, 0], [11, 1.5], [10.2, 2], [10.2, 14], [10.1, 14.2], [10.1, 66], [8.8, 66], [8.8, 20]], color: 0x9c1a14, metal: 0.25, speed: 0.7 },
+  sniper: { profile: [[0, 0], [7.4, 0], [7.4, 1.5], [6.6, 2], [7.4, 4], [6.9, 55], [4.7, 60], [4.7, 69], [4.2, 69], [4.2, 58]], color: 0xc4934a, metal: 1, speed: 0.7 },
 }
 
 interface Casing {
@@ -50,11 +59,21 @@ export class Stage {
   private scene = new THREE.Scene()
   private camera = new THREE.PerspectiveCamera(FOV, 0.5, 0.01, 60)
   private view: ViewModel
+  private surround: Surround
   private glow: Particles
   private smoke: Particles
   private orb = new FireOrb()
   private flight: Flight | null = null
   private flyOrb = new FireOrb()
+  private flames: Sprite[] = []
+  private flameHeat = 0
+  private flameGoal = 0
+  private handFlame: Sprite | null = null
+  private flyFlame: Sprite | null = null
+  private shells = {} as Record<GunId, { geo: THREE.BufferGeometry; mat: THREE.Material }>
+  private turn = new THREE.Matrix4()
+  private bang = 0
+  private still = new THREE.Vector3()
   private muzzleLight = new THREE.PointLight(0xffb066, 0, 2, 1.6)
   private fireLight = new THREE.PointLight(0xff7a2a, 0, 2.5, 1.4)
   private sun = new THREE.DirectionalLight(0xffffff, 2)
@@ -67,33 +86,50 @@ export class Stage {
   private lightGoal = 1
   private fireOn = false
   private hidden = false
-  private emberClock = 0
   private tmp = new THREE.Vector3()
 
-  constructor(canvas: HTMLCanvasElement) {
+  /** progress: 0..1, Modelle und Effekte laden */
+  static async create(canvas: HTMLCanvasElement, progress: (f: number) => void): Promise<Stage> {
+    const books = new Flipbooks()
+    const [models] = await Promise.all([loadModels(progress), books.load()])
+    return new Stage(canvas, models, books)
+  }
+
+  private constructor(
+    canvas: HTMLCanvasElement,
+    models: Record<GunId, WeaponModel>,
+    private books: Flipbooks,
+  ) {
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' })
     this.renderer.setClearColor(0, 0)
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.ratio = Math.min(window.devicePixelRatio || 1, 2)
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer)
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.03).texture
-    pmrem.dispose()
+    this.surround = new Surround(this.renderer)
+    this.scene.environment = this.surround.texture
     this.sun.position.set(-0.6, 1.4, 0.7)
     this.scene.add(this.sun, this.muzzleLight, this.fireLight)
 
-    const mats = createMaterials()
-    this.view = new ViewModel(mats)
+    this.view = new ViewModel(models)
     this.scene.add(this.view.group)
 
     const atlas = createAtlas()
     this.glow = new Particles(260, true, atlas)
     this.smoke = new Particles(120, false, atlas)
-    this.scene.add(this.smoke.mesh, this.glow.mesh, this.orb.group, this.flyOrb.group)
+    this.scene.add(this.smoke.mesh, this.glow.mesh, this.orb.group, this.flyOrb.group, books.group)
 
-    const shell = new THREE.CylinderGeometry(0.0034, 0.0036, 0.017, 12)
-    for (let i = 0; i < 14; i++) {
-      const mesh = new THREE.Mesh(shell, mats.brass)
+    for (const [id, s] of Object.entries(SHELLS) as [GunId, (typeof SHELLS)[GunId]][]) {
+      const geo = new THREE.LatheGeometry(s.profile.map(([r, y]) => new THREE.Vector2(r / 1000, (y - s.profile[4][1] / 2) / 1000)), 16)
+      // Schrotpatrone: Boden aus Messing, Hülse aus rotem Kunststoff
+      const y = geo.attributes.position
+      const tone = new THREE.Color()
+      const colors = new Float32Array(y.count * 3)
+      for (let i = 0; i < y.count; i++) tone.set(id === 'shotgun' && y.getY(i) * 1000 + s.profile[4][1] / 2 < 14.1 ? 0xc99a4b : s.color).toArray(colors, i * 3)
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      this.shells[id] = { geo, mat: new THREE.MeshStandardMaterial({ vertexColors: true, metalness: s.metal, roughness: s.metal > 0.5 ? 0.28 : 0.42, side: THREE.DoubleSide }) }
+    }
+    for (let i = 0; i < 12; i++) {
+      const mesh = new THREE.Mesh(this.shells.pistol.geo, this.shells.pistol.mat)
       mesh.visible = false
       this.scene.add(mesh)
       this.casings.push({ mesh, v: new THREE.Vector3(), spin: new THREE.Vector3(), life: 0 })
@@ -112,11 +148,15 @@ export class Stage {
     this.view.showAll(true)
     this.orb.group.visible = this.flyOrb.group.visible = true
     for (const c of [...this.casings, ...this.tracers]) c.mesh.visible = true
+    this.casings[1].mesh.material = this.shells.shotgun.mat
+    this.books.warmUp(this.renderer)
+    this.books.play({ sheet: 'rauch', at: new THREE.Vector3(0, 0, -3), size: 0.01, life: 1, alpha: 0.01 })
     this.glow.add({ tex: Tex.Glow, x: 0, y: 0, z: -3, life: 0.01, size: 0.01, color: [0, 0, 0], alpha: 0.01 })
     this.renderer.compile(this.scene, this.camera)
     this.renderer.render(this.scene, this.camera)
     for (const c of [...this.casings, ...this.tracers]) c.mesh.visible = false
     this.orb.group.visible = this.flyOrb.group.visible = false
+    this.books.clear()
     this.view.showAll(false)
   }
 
@@ -141,9 +181,15 @@ export class Stage {
     return this.ratio
   }
 
-  /** Helligkeit der echten Umgebung, 0..1 */
-  setAmbient(luma: number): void {
-    this.lightGoal = 0.4 + Math.min(1, luma * 1.5) * 0.85
+  /** Kamerabild ansehen: Helligkeit und Spiegelungen auf der Waffe */
+  see(video: HTMLVideoElement): void {
+    this.surround.update(video)
+    this.lightGoal = 0.62 + Math.min(1, this.surround.luma * 1.4) * 0.6
+  }
+
+  /** Wackeln des Kamerabilds durch Rückstoß und Explosionen */
+  get shake(): Readonly<{ x: number; y: number; r: number }> {
+    return this.view.shake
   }
 
   select(id: WeaponId): void {
@@ -153,41 +199,45 @@ export class Stage {
 
   /** impacts: Bildpunkte der Kugeln, hit = trifft eine Person */
   shot(id: WeaponId, impacts: { p: Point; hit: boolean; distance: number }[], scoped: boolean): void {
-    this.view.shot()
+    if (id === 'fireball') return
     const f = FLASH[id]
-    if (!f) return
     const m = this.view.muzzleWorld(this.tmp).clone()
+    this.view.shot(scoped)
     if (!scoped) {
-      const k = f.size * (0.85 + Math.random() * 0.4)
-      this.glow.add({ tex: Tex.Flash, x: m.x, y: m.y, z: m.z, life: 0.055, size: k, grow: 0.3, color: [1, 0.86, 0.62], colorEnd: [1, 0.5, 0.18], alpha: f.alpha })
-      this.glow.add({ tex: Tex.Glow, x: m.x, y: m.y, z: m.z, life: 0.07, size: k * 0.62, color: [1, 0.95, 0.8], colorEnd: [1, 0.6, 0.25], alpha: 1 })
-      for (let i = 0; i < f.smoke; i++) {
-        this.smoke.add({ tex: Tex.Smoke, x: m.x + spread(0.01), y: m.y + spread(0.01), z: m.z - 0.02, vx: spread(0.1), vy: 0.04 + Math.random() * 0.06, vz: -0.3 * Math.random(), drag: 3, lift: 0.05, life: 0.5 + Math.random() * 0.5, size: 0.04, grow: 3, spin: spread(2), color: [0.72, 0.72, 0.74], alpha: 0.26 })
-      }
-      for (let i = 0; i < 4 + f.smoke; i++) {
-        this.glow.add({ tex: Tex.Glow, x: m.x, y: m.y, z: m.z, vx: spread(0.7), vy: spread(0.7), vz: -1 - Math.random() * 2, drag: 2, life: 0.08 + Math.random() * 0.12, size: 0.006, color: [1, 0.75, 0.35], alpha: 1 })
+      const size = f.size * (0.8 + Math.random() * 0.4)
+      const still = Math.floor(Math.random() * 4) + (f.star ? 4 : 0)
+      const at = new THREE.Vector3(m.x, m.y, m.z - 0.012)
+      this.books.play({ sheet: 'blitz', at, size, still, life: 0.062, alpha: f.alpha, grow: 0.25, rot: f.star ? spread(0.2) : Math.random() * 6.28 })
+      this.glow.add({ tex: Tex.Glow, x: m.x, y: m.y, z: m.z, life: 0.08, size: size * 1.5, color: [1, 0.72, 0.38], colorEnd: [1, 0.4, 0.12], alpha: 0.38 })
+      // Pulverdampf zieht nach vorne weg und bleibt dann stehen
+      this.books.play({ sheet: 'rauch', at: at.clone(), size: 0.1 + f.smoke, life: 0.9 + f.smoke * 3, alpha: 0.2 + f.smoke, grow: 1.1, rot: Math.random() * 6.28, tint: this.ambientTint(0.95), v: new THREE.Vector3(spread(0.03), 0.05, -0.35), world: true })
+      const sparks = id === 'shotgun' ? 16 : id === 'sniper' ? 10 : 5
+      for (let i = 0; i < sparks; i++) {
+        this.glow.add({ tex: Tex.Glow, x: m.x, y: m.y, z: m.z, vx: spread(0.6), vy: spread(0.6) + 0.1, vz: -1.2 - Math.random() * 3, drag: 2.4, lift: -0.8, life: 0.08 + Math.random() * 0.2, size: 0.0045, color: [1, 0.78, 0.4], colorEnd: [1, 0.3, 0.05], alpha: 1 })
       }
       this.muzzleLight.position.copy(m)
-      this.muzzleLight.position.y += 0.03
+      this.muzzleLight.position.y += 0.04
       this.muzzleLight.intensity = f.light
     }
-    if (id === 'pistol' || id === 'rifle') this.eject(0)
+    if (id === 'pistol' || id === 'rifle') this.eject(id)
     if (!scoped) for (const i of impacts.slice(0, id === 'shotgun' ? 4 : 1)) this.trace(m, this.world(i.p, FX_DEPTH))
-    for (const i of impacts) this.impact(i.p, i.hit, i.distance, id === 'shotgun' ? 0.6 : id === 'sniper' ? 1.5 : 1)
+    for (const i of impacts) this.impact(i.p, i.hit, i.distance, id === 'shotgun' ? 0.6 : id === 'sniper' ? 1.6 : 1)
   }
 
   /** Hülse fliegt raus (bei Repetierwaffen erst beim Durchladen) */
-  eject(size: number): void {
+  private eject(id: GunId): void {
     const at = this.view.ejectWorld(this.tmp)
     const c = this.casings.shift()
     if (!at || !c) return
     this.casings.push(c)
-    c.mesh.visible = true
+    const k = SHELLS[id].speed
+    c.mesh.geometry = this.shells[id].geo
+    c.mesh.material = this.shells[id].mat
+    c.mesh.visible = !this.hidden
     c.mesh.position.copy(at)
-    c.mesh.scale.setScalar(1 + size)
-    c.mesh.rotation.set(1.4, Math.random(), Math.random())
-    c.v.set(0.55 + Math.random() * 0.35, 0.6 + Math.random() * 0.35, 0.12 + spread(0.2))
-    c.spin.set(spread(30), spread(30), spread(30))
+    c.mesh.rotation.set(-1.5 + spread(0.2), spread(0.2), spread(0.3))
+    c.v.set(0.75 + Math.random() * 0.4, 0.75 + Math.random() * 0.4, 0.22 + spread(0.25)).multiplyScalar(k)
+    c.spin.set(spread(26), spread(10), -12 - Math.random() * 18).multiplyScalar(k)
     c.life = 0.9
   }
 
@@ -208,57 +258,104 @@ export class Stage {
 
   explode(distance: number, hit: boolean): void {
     this.flight = null
-    this.flyOrb.group.visible = false
-    const s = this.size(0.55, Math.max(2.2, distance))
+    const s = this.size(0.55, Math.max(2.2, distance)) * (hit ? 1 : 0.85)
     const at = this.world({ x: 0, y: 0 }, FX_DEPTH)
-    const n = hit ? 1 : 0.75
-    this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z, life: 0.32, size: s * 4.2 * n, color: [1, 0.55, 0.2], colorEnd: [0.8, 0.15, 0.02], alpha: 0.7 })
-    for (let i = 0; i < 26; i++) {
-      const a = Math.random() * 6.28
-      const v = s * (1 + Math.random() * 3)
-      this.glow.add({ tex: Tex.Smoke, x: at.x, y: at.y, z: at.z + 0.05, vx: Math.cos(a) * v, vy: Math.sin(a) * v, drag: 3.6, lift: s * 1.5, life: 0.35 + Math.random() * 0.45, size: s * (0.8 + Math.random() * 0.9), grow: 0.9, spin: spread(3), color: [1, 0.72, 0.3], colorEnd: [0.75, 0.12, 0.02], alpha: 0.9 })
+    const near = Math.min(1, 4 / Math.max(2, distance))
+    this.view.jolt(1 + near * 2.4)
+    this.bang = 0.5 + near
+    // Weicher Lichtschein statt grellem Blitz
+    this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z - 0.1, life: 0.55, size: s * 8, color: [1, 0.5, 0.18], colorEnd: [0.7, 0.14, 0.02], alpha: 0.5 })
+    this.books.play({ sheet: 'explosion', at: at.clone(), size: s * 6.2, life: 1.9, rot: spread(0.5), world: true, v: new THREE.Vector3(0, s * 0.35, 0) })
+    // Staub am Rand, wird von der Druckwelle weggeschoben
+    for (const dir of [-1, 1]) {
+      this.books.play({ sheet: 'rauch', at: at.clone().add(new THREE.Vector3(dir * s * 0.8, -s * 0.9, -0.05)), size: s * 3.4, life: 1.5, alpha: 0.5, grow: 0.8, rot: Math.random() * 6, tint: this.ambientTint(0.62), world: true, v: new THREE.Vector3(dir * s * 1.6, s * 0.1, 0) })
     }
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 46; i++) {
       const a = Math.random() * 6.28
-      const v = s * (2 + Math.random() * 7)
-      this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z + 0.1, vx: Math.cos(a) * v, vy: Math.sin(a) * v + s, drag: 1.6, lift: -s * 5, life: 0.5 + Math.random() * 0.8, size: s * 0.09, color: [1, 0.7, 0.3], colorEnd: [1, 0.2, 0.02], alpha: 1 })
+      const v = s * (2 + Math.random() * 9)
+      this.glow.add({ tex: i % 3 ? Tex.Glow : Tex.Spark, x: at.x, y: at.y, z: at.z + 0.1, vx: Math.cos(a) * v, vy: Math.sin(a) * v + s * 1.5, rot: a, drag: 1.7, lift: -s * 5, life: 0.5 + Math.random() * 1.1, size: s * (i % 3 ? 0.075 : 0.5), color: [1, 0.72, 0.32], colorEnd: [1, 0.2, 0.02], alpha: 1, world: true })
     }
-    for (let i = 0; i < 12; i++) {
-      this.smoke.add({ tex: Tex.Smoke, x: at.x + spread(s), y: at.y + spread(s), z: at.z, vx: spread(s), vy: s * (0.4 + Math.random()), drag: 1, delay: 0.12 + Math.random() * 0.15, life: 1.1 + Math.random() * 0.8, size: s * 1.4, grow: 1.3, spin: spread(1), color: [0.16, 0.14, 0.13], colorEnd: [0.4, 0.4, 0.4], alpha: 0.5 })
+    // Brocken
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * 3.14
+      const v = s * (3 + Math.random() * 5)
+      this.smoke.add({ tex: Tex.Chip, x: at.x, y: at.y, z: at.z + 0.1, vx: Math.cos(a) * v, vy: Math.sin(a) * v, drag: 0.7, lift: -s * 9, life: 0.8 + Math.random() * 0.4, size: s * (0.06 + Math.random() * 0.1), spin: spread(14), color: [0.1, 0.09, 0.08], alpha: 1, world: true })
     }
   }
 
-  /** Kleine Flammen auf einer brennenden Person */
-  burnOn(b: PersonBox, dt: number): void {
-    this.emberClock += dt
-    while (this.emberClock > 0.035) {
-      this.emberClock -= 0.035
-      const at = this.world({ x: b.x + b.w * (0.25 + Math.random() * 0.5), y: b.y + b.h * (0.15 + Math.random() * 0.5) }, FX_DEPTH)
-      const s = (b.w * this.unitPx * this.perPx(FX_DEPTH)) / 2
-      this.glow.add({ tex: Tex.Smoke, x: at.x, y: at.y, z: at.z, vy: s * (1 + Math.random()), life: 0.4 + Math.random() * 0.3, size: s * (0.4 + Math.random() * 0.4), grow: -0.5, spin: spread(3), color: [1, 0.6, 0.2], colorEnd: [0.8, 0.12, 0.02], alpha: 0.75 })
+  /** Flammen auf einer brennenden Person, jedes Bild aufrufen */
+  burnOn(b: PersonBox): void {
+    this.flameGoal = 1
+    if (!this.flames.length) {
+      for (let i = 0; i < 3; i++) this.flames.push(this.books.play({ sheet: 'flamme', at: new THREE.Vector3(), size: 0.01, life: 1.05 + i * 0.13, loop: true, alpha: 0 }))
+      this.flames.forEach((f, i) => (f.age = i * 0.37))
+    }
+    const spots = [[0.5, 0.3, 1.25], [0.3, 0.5, 0.95], [0.7, 0.62, 0.9]]
+    const w = b.w * this.unitPx * this.perPx(FX_DEPTH)
+    this.flames.forEach((f, i) => {
+      const [x, y, k] = spots[i]
+      const at = this.world({ x: b.x + b.w * x, y: b.y + b.h * y }, FX_DEPTH)
+      f.clip!.size = w * k
+      f.clip!.stretch = 1.35
+      f.clip!.at.set(at.x, at.y + w * k * 0.35, at.z + i * 0.01)
+    })
+    if (Math.random() < 0.3) {
+      const at = this.world({ x: b.x + b.w * Math.random(), y: b.y + b.h * (0.2 + Math.random() * 0.4) }, FX_DEPTH)
+      this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z + 0.1, vx: spread(w * 0.4), vy: w * (1 + Math.random() * 1.5), life: 0.6 + Math.random() * 0.6, size: w * 0.035, color: [1, 0.7, 0.3], colorEnd: [1, 0.2, 0.02], alpha: 1, world: true })
     }
   }
 
-  update(dt: number, s: { reload: number; empty: boolean; hidden: boolean }): void {
+  /** Ausgeschaltet: Die Person zerfällt kurz in Glut und Staub. Kein Blut. */
+  down(b: PersonBox): void {
+    const w = b.w * this.unitPx * this.perPx(FX_DEPTH)
+    const h = b.h * this.unitPx * this.perPx(FX_DEPTH)
+    const at = this.world({ x: b.x + b.w / 2, y: b.y + b.h * 0.42 }, FX_DEPTH)
+    this.books.play({ sheet: 'rauch', at: at.clone(), size: Math.max(w * 2.4, h * 0.9), life: 1.3, alpha: 0.6, grow: 0.5, rot: Math.random() * 6, tint: this.ambientTint(0.9), world: true, v: new THREE.Vector3(0, h * 0.06, 0) })
+    for (let i = 0; i < 54; i++) {
+      const x = at.x + spread(w * 0.42)
+      const y = at.y + spread(h * 0.42)
+      this.glow.add({ tex: Tex.Glow, x, y, z: at.z + 0.1, vx: spread(w * 0.7), vy: h * (0.1 + Math.random() * 0.5), drag: 0.9, lift: h * 0.12, delay: Math.random() * 0.22, life: 0.5 + Math.random() * 1, size: w * (0.03 + Math.random() * 0.05), color: [1, 0.82, 0.5], colorEnd: [1, 0.25, 0.04], alpha: 1, world: true })
+    }
+  }
+
+  /** turn: Drehung des Handys seit dem letzten Bild (hoch, links, rollen) */
+  update(dt: number, s: { reload: number; empty: boolean; hidden: boolean; turn?: THREE.Vector3 }): void {
+    const turn = s.turn ?? this.still
     this.light += (this.lightGoal - this.light) * Math.min(1, dt * 2)
-    this.scene.environmentIntensity = this.light * 0.85
-    this.sun.intensity = this.light * 2
+    this.scene.environmentIntensity = this.light
+    this.sun.intensity = this.light * 1.3
     this.muzzleLight.intensity *= Math.exp(-dt * 34)
+    this.bang *= Math.exp(-dt * 5)
 
     this.view.group.visible = !s.hidden
     this.hidden = s.hidden
-    this.view.update(dt, s.reload, s.empty)
+    if (this.view.update(dt, s.reload, s.empty, turn) && this.view.current) this.eject(this.view.current)
     this.updateOrbs(dt)
-    this.glow.update(dt)
-    this.smoke.update(dt)
+    // Was in der Welt steht, wandert gegen die Drehung des Handys
+    let world: THREE.Matrix4 | null = null
+    if (turn.lengthSq() > 1e-9) {
+      const k = (this.unitPx * this.perPx(1)) / REAL
+      world = this.turn.makeRotationFromEuler(new THREE.Euler(-turn.x * k, -turn.y * k, -turn.z))
+    }
+    this.flameHeat += (this.flameGoal - this.flameHeat) * Math.min(1, dt * 5)
+    this.flameGoal = 0
+    for (const f of this.flames) f.clip!.alpha = this.flameHeat * 0.9
+    if (this.flames.length && this.flameHeat < 0.02) {
+      this.flames.forEach((f) => this.books.stop(f))
+      this.flames = []
+    }
+    this.books.update(dt, world)
+    this.glow.update(dt, world)
+    this.smoke.update(dt, world)
 
     for (const c of this.casings) {
       if (!c.mesh.visible) continue
       c.life -= dt
       if (c.life <= 0) c.mesh.visible = false
-      c.v.y -= 4.2 * dt
+      c.v.y -= 5.5 * dt
       c.mesh.position.addScaledVector(c.v, dt)
       c.mesh.rotation.x += c.spin.x * dt
+      c.mesh.rotation.y += c.spin.y * dt
       c.mesh.rotation.z += c.spin.z * dt
     }
     for (const t of this.tracers) {
@@ -289,15 +386,21 @@ export class Stage {
       const shake = this.orbLevel * 0.0022
       o.position.set(ORB_HOME.x + spread(shake), ORB_HOME.y + this.orbLevel * 0.018 + spread(shake) + Math.sin(performance.now() / 600) * 0.003, ORB_HOME.z)
       this.orb.update(dt, 0.74 + this.orbLevel * 0.22)
-      this.flames(o.position, size, dt, 1 + this.orbLevel * 1.5)
+      this.embers(o.position, size, dt, 0.5 + this.orbLevel * 2)
     }
-    this.fireLight.intensity = o.visible ? 0.3 + this.orbLevel * 0.6 : 0
+    this.handFlame = this.flame(this.handFlame, o.visible, o.position, size * 5.6, 0.5 + this.orbLevel * 0.45)
+    const flicker = 0.85 + Math.sin(performance.now() / 47) * 0.08 + Math.sin(performance.now() / 83) * 0.07
+    this.fireLight.intensity = ((o.visible ? 0.3 + this.orbLevel * 0.8 : 0) + this.bang * 1.6) * flicker
     this.fireLight.position.copy(o.position)
+    if (this.bang > 0.1) this.fireLight.position.set(0, 0.05, -1)
 
     const f = this.flight
     const g = this.flyOrb.group
     g.visible = !!f
-    if (!f) return
+    if (!f) {
+      this.flyFlame = this.flame(this.flyFlame, false, g.position, 0, 0)
+      return
+    }
     f.t = Math.min(1, f.t + dt / f.duration)
     // Startet in der Hand, zieht dann genau aufs Fadenkreuz
     const z = f.from.z - (f.depth - 0.5) * f.t
@@ -307,19 +410,41 @@ export class Stage {
     const r = (0.05 + f.charge * 0.03) * (1 + f.t * 2.2)
     g.scale.setScalar(r)
     this.flyOrb.update(dt, 0.95)
-    this.flames(g.position, r, dt, 2.4)
-    if (Math.random() < dt * 40) {
-      this.smoke.add({ tex: Tex.Smoke, x: g.position.x, y: g.position.y, z: g.position.z + r, vy: 0.15, life: 0.7, size: r * 1.6, grow: 1.6, spin: spread(2), color: [0.22, 0.2, 0.19], alpha: 0.3 })
+    this.flyFlame = this.flame(this.flyFlame, true, g.position, r * 6, 1)
+    this.embers(g.position, r, dt, 3)
+    if (Math.random() < dt * 16) {
+      this.books.play({ sheet: 'rauch', at: g.position.clone().add(new THREE.Vector3(0, 0, r)), size: r * 3.4, life: 0.9, alpha: 0.35, grow: 0.8, rot: Math.random() * 6, tint: [0.2, 0.19, 0.18], world: true })
     }
   }
 
-  private flames(at: THREE.Vector3, r: number, dt: number, rate: number): void {
-    let n = dt * 46 * rate
+  /** Lodernde Flamme um einen Feuerball */
+  private flame(s: Sprite | null, on: boolean, at: THREE.Vector3, size: number, alpha: number): Sprite | null {
+    if (!on) {
+      if (s) this.books.stop(s)
+      return null
+    }
+    s ??= this.books.play({ sheet: 'flamme', at: new THREE.Vector3(), size, life: 0.95, loop: true })
+    const c = s.clip!
+    c.size = size
+    c.alpha = alpha
+    c.stretch = 1.2
+    // Der Brennpunkt liegt im Film unterhalb der Mitte
+    c.at.set(at.x, at.y + size * 0.3, at.z)
+    return s
+  }
+
+  private embers(at: THREE.Vector3, r: number, dt: number, rate: number): void {
+    let n = dt * 14 * rate
     while (n > Math.random()) {
       n--
-      this.glow.add({ tex: Tex.Smoke, x: at.x + spread(r * 1.1), y: at.y + spread(r * 0.7), z: at.z + r * 0.3, vx: spread(r), vy: r * (2.5 + Math.random() * 3), life: 0.22 + Math.random() * 0.28, size: r * (0.9 + Math.random() * 0.8), grow: -0.6, spin: spread(4), color: [1, 0.55, 0.16], colorEnd: [0.75, 0.1, 0.01], alpha: 0.6 })
-      if (Math.random() < 0.28) this.glow.add({ tex: Tex.Glow, x: at.x + spread(r), y: at.y + r * 0.4, z: at.z + r * 0.4, vx: spread(r * 4), vy: r * (3 + Math.random() * 6), life: 0.4 + Math.random() * 0.5, size: r * 0.13, color: [1, 0.75, 0.35], colorEnd: [1, 0.25, 0.03], alpha: 1 })
+      this.glow.add({ tex: Tex.Glow, x: at.x + spread(r), y: at.y + r * 0.4, z: at.z + r * 0.4, vx: spread(r * 4), vy: r * (3 + Math.random() * 7), life: 0.4 + Math.random() * 0.6, size: r * (0.07 + Math.random() * 0.08), color: [1, 0.75, 0.35], colorEnd: [1, 0.25, 0.03], alpha: 1, world: true })
     }
+  }
+
+  /** Rauch und Staub so hell wie die Umgebung */
+  private ambientTint(k: number): [number, number, number] {
+    const v = k * Math.min(1, 0.35 + this.surround.luma * 1.1)
+    return [v, v * 0.985, v * 0.96]
   }
 
   private trace(from: THREE.Vector3, to: THREE.Vector3): void {
@@ -331,19 +456,23 @@ export class Stage {
     t.mesh.visible = true
   }
 
+  /** Person: heller Staub, Stofffetzen, wenig Funken. Wand: Funken und dunkler Staub. */
   private impact(p: Point, hit: boolean, distance: number, power: number): void {
     const at = this.world(p, FX_DEPTH)
     const s = Math.max(this.size(0.12, distance), 7 * this.perPx(FX_DEPTH)) * power
-    this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z, life: 0.09, size: s * (hit ? 2.6 : 1.8), color: hit ? [1, 0.93, 0.8] : [1, 0.7, 0.35], alpha: 0.85 })
-    const n = hit ? 9 : 6
+    this.glow.add({ tex: Tex.Glow, x: at.x, y: at.y, z: at.z, life: 0.09, size: s * (hit ? 3 : 2.2), color: hit ? [1, 0.93, 0.8] : [1, 0.7, 0.35], alpha: 0.8 })
+    this.books.play({ sheet: 'rauch', at: at.clone(), size: s * (hit ? 7 : 5.5), life: hit ? 0.62 : 0.8, alpha: hit ? 0.72 : 0.6, grow: 0.5, rot: Math.random() * 6, tint: this.ambientTint(hit ? 1.05 : 0.66), world: true, v: new THREE.Vector3(spread(s), s * 0.8, 0) })
+    const n = hit ? 7 : 11
     for (let i = 0; i < n; i++) {
       const a = Math.random() * 6.28
-      const v = s * (4 + Math.random() * 12)
-      this.glow.add({ tex: Tex.Spark, x: at.x, y: at.y, z: at.z, vx: Math.cos(a) * v, vy: Math.sin(a) * v, rot: a, drag: 7, life: 0.12 + Math.random() * 0.16, size: s * (0.7 + Math.random() * 0.8), grow: -0.5, color: [1, 0.85, 0.6], colorEnd: [1, 0.4, 0.1], alpha: 1 })
+      const v = s * (5 + Math.random() * 14)
+      this.glow.add({ tex: Tex.Spark, x: at.x, y: at.y, z: at.z, vx: Math.cos(a) * v, vy: Math.sin(a) * v, rot: a, drag: 7, life: 0.1 + Math.random() * 0.18, size: s * (0.7 + Math.random() * 0.9), grow: -0.5, color: [1, 0.85, 0.6], colorEnd: [1, 0.4, 0.1], alpha: 1, world: true })
     }
-    for (let i = 0; i < 3; i++) {
-      const g = hit ? 0.85 : 0.52
-      this.smoke.add({ tex: Tex.Smoke, x: at.x + spread(s * 0.3), y: at.y + spread(s * 0.3), z: at.z - 0.05, vx: spread(s * 2), vy: s * Math.random() * 1.6, drag: 2, life: 0.35 + Math.random() * 0.4, size: s * 1.1, grow: 1.6, spin: spread(2), color: [g, g * 0.97, g * 0.92], alpha: 0.42 })
+    for (let i = 0; i < (hit ? 9 : 5); i++) {
+      const a = Math.random() * 6.28
+      const v = s * (2 + Math.random() * 8)
+      const g = hit ? 0.55 + Math.random() * 0.4 : 0.2
+      this.smoke.add({ tex: Tex.Chip, x: at.x, y: at.y, z: at.z + 0.05, vx: Math.cos(a) * v, vy: Math.sin(a) * v + s * 4, drag: 2.2, lift: -s * 22, life: 0.35 + Math.random() * 0.35, size: s * (0.14 + Math.random() * 0.2), spin: spread(16), color: [g, g * 0.97, g * 0.92], alpha: 0.95, world: true })
     }
   }
 

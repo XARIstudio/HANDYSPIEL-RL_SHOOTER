@@ -37,6 +37,7 @@ export class Hud {
   private scope = el('div', 'scope', '<div class="lens"></div>')
   private numbers = el('div', 'numbers')
   private notice = el('div', 'notice')
+  private banner = el('div', 'banner', '<strong></strong><span></span>')
   private wound = el('div', 'wound')
   private center = el('div', 'center')
   private clock = el('div', 'clock', '<strong></strong><span></span>')
@@ -96,7 +97,7 @@ export class Hud {
     const right = el('div', 'right')
     right.append(this.zoomBtn, this.reloadBtn, this.fire)
 
-    this.root.append(this.scope, this.wound, this.numbers, this.cross, this.marker, this.range, target, score, button('round pause', PAUSE_ICON, () => act.pause(), 'Pause'), this.notice, this.clock, this.center, ammo, bars, right)
+    this.root.append(this.scope, this.wound, this.numbers, this.cross, this.marker, this.range, target, score, button('round pause', PAUSE_ICON, () => act.pause(), 'Pause'), this.notice, this.banner, this.clock, this.center, ammo, bars, right)
     // Kein Kontextmenü und keine Lupe beim langen Drücken
     this.root.addEventListener('contextmenu', (e) => e.preventDefault())
     this.root.addEventListener('touchstart', (e) => { if (!(e.target as Element).closest('.pause')) e.preventDefault() }, { passive: false })
@@ -180,6 +181,17 @@ export class Hud {
       s.textContent = small
       this.center.replaceChildren(...(big ? [b, s] : []))
     })
+  }
+
+  /** Abschuss: Zeile mit Grund, darüber bei besonderen Abschüssen die große Ansage */
+  announce(text: string, reason: string, level: number): void {
+    clearTimeout(this.noticeTimer)
+    this.notice.classList.remove('on')
+    this.banner.className = `banner l${level}`
+    this.banner.children[0].textContent = text
+    this.banner.children[1].textContent = reason
+    void this.banner.offsetWidth
+    this.banner.classList.add('go')
   }
 
   say(text: string, ms = 1400): void {

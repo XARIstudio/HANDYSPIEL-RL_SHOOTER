@@ -4,7 +4,7 @@ Lasertag mit dem Handy. Die Kamera zeigt die echte Umgebung, darüber liegt eine
 realistische Waffe. Wer den Freund im Fadenkreuz hat und abdrückt, trifft ihn,
 und auf dessen Handy kommt der Treffer an.
 
-Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **Etappe 2 ist gebaut und wartet auf den Test mit zwei echten Handys.** Etappe 3 erst danach.
+Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **Etappe 2 ist mit zwei Handys getestet und läuft.** **Etappe 3 ist gebaut und wartet auf den Test.** Etappe 4 erst danach.
 
 ## Entschieden (27.12.2026)
 
@@ -13,7 +13,7 @@ Stand: **Etappe 1 ist fertig, die Messziele sind am echten Handy erreicht.** **E
 | Spielart | Echte Kamera, echte Gegner, Handy ist die Waffe |
 | Look | Echtes Kamerabild, realistische Waffen und Effekte. Kein Comic, kein Neon |
 | Haltung | **Querformat**, Handy quer in beiden Händen |
-| Waffenmodelle | Die ersten sind nur Platzhalter. Ziel ist extrem realistisch, später mit Blender gebaut |
+| Waffenmodelle | Eigene Modelle, mit Blender per Skript gebaut (`blender/`). Ziel ist extrem realistisch |
 | Erste Version | Nur 1 gegen 1 |
 | Verbindung | Über einen Online-Dienst mit Raumcode, auch mit mobilen Daten |
 | Sieg | Meiste Abschüsse auf Zeit, mit Wiedereinstieg |
@@ -61,8 +61,12 @@ Kopftreffer zählen doppelt, außer beim Feuerball. Werte nach echten Tests anpa
 - **MediaPipe bleibt auf 0.10.21.** Neuere Versionen (geprüft: 1.5.0) senden Nutzungsdaten an Google. Nicht einfach hochziehen.
 - **Personenerkennung auf dem Gerät:** `@mediapipe/tasks-vision`, ObjectDetector mit EfficientDet-Lite0, nur Klasse `person`. Hinter einem Interface `Detector`, damit das Modell austauschbar bleibt.
 - **Verbindung:** PeerJS. Dessen kostenloser Dienst stellt nur den Kontakt her, danach reden die Handys direkt miteinander. Hinter einem Interface `Transport`.
-- **3D-Waffen:** Three.js mit PBR-Material. Aktuell Platzhalter, die `src/render/models.ts` im Code baut (Ansicht: `npm run dev`, dann `dev/models.html`). Später GLB aus Blender unter `public/models/`. Fremde Modelle nur mit freier Lizenz (am besten CC0), Quelle in `CREDITS.md`. Keine echten Markennamen oder Logos.
-- **Ton:** WebAudio, erzeugt oder CC0-Dateien.
+- **3D-Waffen:** Three.js mit PBR-Material. Die GLB-Dateien in `src/assets/models/` baut `blender/build.py`, siehe „Grafik und Ton neu erzeugen“. Fremde Modelle nur mit freier Lizenz (am besten CC0), Quelle in `CREDITS.md`. Keine echten Markennamen oder Logos.
+- **Spiegelungen:** `render/surround.ts` baut aus dem Kamerabild eine grobe Rundumsicht, höchstens alle 0,7 s und nur, wenn sich das Bild ändert (rechenintensiv). Die Waffe übernimmt so Licht und Farbe der echten Umgebung.
+- **Feuer, Rauch, Explosion:** kurze Filme aus einer eigenen Strömungssimulation (`blender/feuer.py`), abgespielt in `render/flipbook.ts`.
+- **Bewegungssensor:** `motion.ts`. Die Waffe zieht beim Drehen träge nach, Rauch bleibt an seinem Platz. Das iPhone fragt einmal um Erlaubnis, ohne geht es auch.
+- **Ton:** WebAudio. Schüsse und Mechanik rechnet `blender/toene.py` vor, kurze Signaltöne entstehen in `audio.ts`.
+- **App:** `src/sw.js` speichert die Dateien, `vite.config.ts` trägt beim Bauen die Liste ein.
 
 ```
 src/
@@ -73,8 +77,26 @@ src/
   net/               Transport-Interface, PeerJS, Mock, Nachrichten
   render/            Waffen, Mündungsfeuer, Feuerball, Treffereffekte
   ui/                Start, Lobby, HUD, Ergebnis
-  audio.ts
+  audio.ts           Ton
+  motion.ts          Bewegungssensor
+  assets/            Fertige Modelle, Effekte, Töne (nicht von Hand ändern)
+blender/             Skripte, die diese Dateien erzeugen
+dev/stage.html       Waffen und Effekte ohne Kamera ansehen (`npm run dev`)
 ```
+
+### Grafik und Ton neu erzeugen
+
+Braucht Python mit `bpy numpy scipy pillow lameenc`, sonst nichts. Kein Teil des normalen Builds.
+
+```
+python blender/build.py rifle            eine Waffe, etwa 3 bis 4 min (--size 512 für eine schnelle Vorschau)
+python blender/feuer.py explosion        etwa 4 min (--fast für eine Vorschau)
+python blender/toene.py pistol1          Sekunden
+```
+
+Bewegliche Teile heißen `action`, `magazine`, `pump`, `bolt`, der Rest `body`. Mündung und
+Auswurf stehen in `render/models.ts`. Zeiten für Durchladen und Nachladen stehen nur in
+`render/viewmodel.ts` (`CYCLE`, `RELOAD`), der Ton richtet sich danach.
 
 ### Trefferlogik
 
@@ -147,18 +169,23 @@ Die Testanzeige hat dafür Messknöpfe für 2, 5 und 10 m und „Teilen“.
 - [x] Treffer, Leben, Ausscheiden, Wiedereinstieg, Uhr, Punktestand, Ergebnis, Revanche
 - [x] Wiederverbinden
 - [x] Automatischer Test mit zwei Browserfenstern und Mock-Detector: `npm run e2e`, mit `E2E_ECHT=1` über den echten Dienst (braucht ein installiertes Playwright)
-- [ ] 5-Minuten-Runde mit zwei Handys im WLAN
-- [ ] 5-Minuten-Runde mit zwei Handys, beide mit mobilen Daten
+- [x] Runde mit zwei echten Handys gespielt (27.12.2026): läuft
+- [ ] Runde, bei der beide mobile Daten benutzen (nicht einzeln bestätigt)
 
 **Fertig, wenn:** Zwei echte Handys eine 5-Minuten-Runde ohne Abbruch spielen, einmal
 im WLAN und einmal beide mit mobilen Daten.
 
 ### Etappe 3: Richtig geil machen
-- [ ] Extrem realistische Waffen in Blender bauen, als GLB einbinden
-- [ ] Rückstoß und Sounds deutlich realistischer
-- [ ] Bessere Animationen, Blut-freie Treffereffekte auf der Person
-- [ ] Feuerball mit Glut, Rauch, Explosion und Lichtschein
-- [ ] Balancing nach echten Runden, Ansagen („Doppelabschuss“), Installieren als App
+- [x] Realistische Waffen in Blender gebaut, als GLB eingebunden, spiegeln die echte Umgebung
+- [x] Rückstoß (schlagartig, um Hand oder Schulter), Bild wackelt mit, neue Sounds mit Hall und Mechanik
+- [x] Bessere Animationen (Durchladen, Magazinwechsel, Hülsen), Blut-freie Treffereffekte auf der Person
+- [x] Feuerball mit Glut, Rauch, Explosion und Lichtschein
+- [x] Ansagen („Doppelabschuss“, Serien), Installieren als App
+- [ ] Test am echten Handy: Bilder pro Sekunde, Klang, Rückstoß
+- [ ] Balancing nach echten Runden (Werte sind noch die Startwerte, Rückmeldung fehlt)
+
+Ideen zum Ausarbeiten danach: Hände mit Handschuhen an der Waffe, Aufnahmen echter
+Schüsse mit freier Lizenz, Treffer als Umriss der Person statt an einem Punkt.
 
 ### Etappe 4: 3 bis 6 Spieler
 - [ ] Alle gegen alle und 2 Teams

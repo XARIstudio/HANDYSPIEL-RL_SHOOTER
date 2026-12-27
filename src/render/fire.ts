@@ -39,7 +39,7 @@ export class FireOrb {
           vec3 c = mix(vec3(0.32, 0.03, 0.0), vec3(1.0, 0.28, 0.02), smoothstep(0.0, 0.42, k));
           c = mix(c, vec3(1.0, 0.68, 0.2), smoothstep(0.38, 0.75, k));
           c = mix(c, vec3(1.0, 0.96, 0.8), smoothstep(0.74, 1.0, k));
-          gl_FragColor = vec4(c, smoothstep(0.02, 0.5, vRim + n * 0.35 - 0.12));
+          gl_FragColor = vec4(c, smoothstep(0.22, 0.85, vRim + n * 0.4 - 0.1));
         }`,
     })
     const ball = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 20), this.core)

@@ -1,6 +1,7 @@
 # Quellen
 
-Waffen, Effekte, Oberflächen, Symbole und Geräusche sind für dieses Spiel selbst erzeugt (im Code).
+Waffen, Effekte, Oberflächen, Symbole und Geräusche sind für dieses Spiel selbst erzeugt,
+ohne fremde Vorlagen. Die Skripte dazu liegen in `blender/`.
 
 | Was | Lizenz |
 |---|---|

@@ -25,7 +25,11 @@ for (const file of git('ls-files', '-z').toString().split('\0').filter(Boolean))
   const data = git('show', `:${file}`)
   // Handyfotos tragen oft Standort und Gerät in den Metadaten
   if (/\.(jpe?g|heic|tiff?|webp|png)$/i.test(file) && /Exif\0|eXIf/.test(data.toString('latin1'))) found.push(`${file}: Bild mit Metadaten (Standort, Gerät)`)
-  if (data.includes(0)) continue
+  if (data.includes(0)) {
+    // Erzeugte Dateien (Modelle, Python-Zwischenstände) verraten sonst, auf welchem Rechner sie entstanden sind
+    if (/(\/(home|Users|root|tmp)\/|[A-Z]:\\Users\\)[A-Za-z0-9._-]{2,}/.test(data.toString('latin1'))) found.push(`${file}: lokaler Pfad in einer Binärdatei`)
+    continue
+  }
   // Paketnamen wie three@0.1 im Lockfile sind keine E-Mails, Schlüssel werden trotzdem gesucht
   const rules = file === 'package-lock.json' ? RULES.filter(([n]) => n !== 'E-Mail-Adresse') : RULES
   data.toString('utf8').split('\n').forEach((line, i) => {

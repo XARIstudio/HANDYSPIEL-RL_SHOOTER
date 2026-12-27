@@ -1,6 +1,7 @@
 import type { WeaponId } from './combat/weapons'
+import { CYCLE, RELOAD } from './render/viewmodel'
 
-/** Alle Geräusche werden berechnet, es gibt keine Tondateien. */
+/** Schüsse und Mechanik sind selbst gerechnete Aufnahmen, die kurzen Signaltöne entstehen direkt hier. */
 
 const RATE = 44100
 type Buf = Float32Array<ArrayBuffer>
@@ -23,62 +24,6 @@ function filteredNoise(cutoff: (t: number) => number): (t: number) => number {
   }
 }
 
-interface Gun {
-  len: number
-  crack: number
-  crackDecay: number
-  bright: number
-  thump: number
-  thumpHz: number
-  tail: number
-  tailDecay: number
-}
-
-function gunshot(g: Gun): Buf {
-  const crack = filteredNoise((t) => 900 + g.bright * Math.exp(-t * 28))
-  const body = filteredNoise((t) => 320 + 1500 * Math.exp(-t * 14))
-  const tail = filteredNoise((t) => 260 + 1100 * Math.exp(-t * 3))
-  let phase = 0
-  return make(g.len, (t) => {
-    phase += (2 * Math.PI * (g.thumpHz * (0.35 + 1.6 * Math.exp(-t * 26)))) / RATE
-    const click = t < 0.0012 ? (Math.random() * 2 - 1) * 1.4 : 0
-    // Nachhall mit einzelnen Echos von Wänden
-    const echo = 1 + 0.7 * Math.exp(-Math.pow((t - 0.11) * 30, 2)) + 0.4 * Math.exp(-Math.pow((t - 0.23) * 22, 2))
-    const v =
-      click +
-      crack(t) * g.crack * 2.6 * Math.exp(-t * g.crackDecay) +
-      body(t) * 5 * Math.exp(-t * 17) +
-      Math.sin(phase) * g.thump * Math.exp(-t * 15) +
-      tail(t) * g.tail * 3.4 * echo * Math.exp(-t * g.tailDecay)
-    return Math.tanh(v * 1.5) * 0.9 * Math.min(1, (g.len - t) * 20)
-  })
-}
-
-/** Metallisches Klacken: kurze Rauschspitze plus schwingendes Blech */
-function clack(hz: number, weight: number, decay = 60): Buf {
-  const n = filteredNoise(() => 5200)
-  return make(0.16, (t) => {
-    const ring = Math.sin(6.283 * hz * t) * 0.35 + Math.sin(6.283 * hz * 2.71 * t) * 0.22 + Math.sin(6.283 * hz * 4.3 * t) * 0.14
-    return (n(t) * 2.4 * Math.exp(-t * 150) + ring * Math.exp(-t * decay) + Math.sin(6.283 * 130 * t) * weight * Math.exp(-t * 70)) * 0.6
-  })
-}
-
-function whoosh(): Buf {
-  const n = filteredNoise((t) => 300 + 2600 * Math.sin(Math.min(1, t / 0.5) * Math.PI))
-  return make(0.7, (t) => Math.tanh(n(t) * 4 * Math.sin(Math.min(1, t / 0.7) * Math.PI)) * 0.8)
-}
-
-function explosion(): Buf {
-  const n = filteredNoise((t) => 90 + 2600 * Math.exp(-t * 6))
-  const crackle = filteredNoise(() => 3500)
-  let phase = 0
-  return make(1.9, (t) => {
-    phase += (6.283 * (30 + 60 * Math.exp(-t * 7))) / RATE
-    const spark = Math.random() < 0.0012 * Math.exp(-t * 1.5) ? 1.5 : 0
-    return Math.tanh(n(t) * 9 * Math.exp(-t * 2.7) + Math.sin(phase) * 1.1 * Math.exp(-t * 4) + crackle(t) * 0.3 * Math.exp(-t * 2) + spark) * 0.95 * Math.min(1, (1.9 - t) * 8)
-  })
-}
-
 /** Nahtlose Schleife: Feuer prasselt */
 function fireLoop(): Buf {
   const n = filteredNoise((t) => 420 + 160 * Math.sin(t * 6.283))
@@ -95,20 +40,6 @@ function fireLoop(): Buf {
 const blip = (hz: number, len: number, bend = 0): Buf => make(len, (t) => Math.sin(6.283 * (hz + bend * t) * t) * Math.exp((-t * 7) / len) * 0.5 * Math.min(1, t * 900))
 
 const SOUNDS = {
-  pistol: () => gunshot({ len: 0.75, crack: 1, crackDecay: 34, bright: 7500, thump: 0.75, thumpHz: 120, tail: 0.24, tailDecay: 7 }),
-  rifle: () => gunshot({ len: 0.7, crack: 1.25, crackDecay: 38, bright: 9500, thump: 0.65, thumpHz: 135, tail: 0.26, tailDecay: 7.5 }),
-  shotgun: () => gunshot({ len: 1.2, crack: 1.1, crackDecay: 20, bright: 5200, thump: 1.3, thumpHz: 82, tail: 0.44, tailDecay: 4.4 }),
-  sniper: () => gunshot({ len: 1.7, crack: 1.6, crackDecay: 24, bright: 11000, thump: 1.15, thumpHz: 90, tail: 0.6, tailDecay: 2.9 }),
-  dry: () => clack(2300, 0.05, 110),
-  magOut: () => clack(760, 0.35),
-  magIn: () => clack(980, 0.8, 75),
-  rackBack: () => clack(1450, 0.3, 80),
-  rackFwd: () => clack(1150, 0.7, 65),
-  shell: () => clack(1900, 0.25, 95),
-  casing: () => clack(4300, 0, 38),
-  draw: () => clack(620, 0.3, 90),
-  hit: () => blip(1250, 0.07),
-  head: () => blip(1900, 0.2, 900),
   kill: () => {
     const a = blip(620, 0.5)
     const b = blip(930, 0.5)
@@ -126,19 +57,26 @@ const SOUNDS = {
   beep: () => blip(880, 0.12),
   go: () => blip(1320, 0.5),
   end: () => blip(660, 0.9, -160),
-  whoosh,
-  explosion,
   fireLoop,
 } satisfies Record<string, () => Buf>
 
-export type SoundName = keyof typeof SOUNDS
+/** Vorab gerechnete Aufnahmen aus blender/toene.py. Mehrere Varianten (pistol1, pistol2 …) wechseln sich ab. */
+const FILES: Record<string, string[]> = {}
+for (const [path, url] of Object.entries(import.meta.glob<string>('./assets/sfx/*.mp3', { query: '?url', import: 'default', eager: true })).sort()) {
+  const name = path.replace(/^.*\/|\.mp3$/g, '')
+  ;(FILES[/^sting/.test(name) ? name : name.replace(/\d$/, '')] ??= []).push(url)
+}
+
+export type SoundName = keyof typeof SOUNDS | 'dry' | 'magOut' | 'magIn' | 'rackBack' | 'rackFwd' | 'pumpBack' | 'pumpFwd' | 'boltUp' | 'boltDown' | 'shell' | 'draw' | 'casing' | 'hull' | 'hit' | 'head' | 'explosion' | 'whoosh' | 'sting1' | 'sting2' | 'sting3' | 'sting4' | Exclude<WeaponId, 'fireball'>
 
 export class Sound {
   private ctx: AudioContext | null = null
   private out: AudioNode | null = null
-  private buffers = new Map<SoundName, AudioBuffer>()
+  private buffers = new Map<string, AudioBuffer[]>()
+  private lastPick = new Map<string, number>()
+  private files: Promise<Map<string, ArrayBuffer[]>> | null = null
   private fire: { src: AudioBufferSourceNode; gain: GainNode } | null = null
-  private pending: number[] = []
+  private pending: AudioBufferSourceNode[] = []
 
   /** Muss direkt nach einem Tippen aufgerufen werden */
   /** Schon einmal freigeschaltet? */
@@ -167,59 +105,87 @@ export class Sound {
     void this.ctx.resume().catch(() => {})
   }
 
-  /** Geräusche vorab berechnen */
-  prepare(): void {
-    if (!this.ctx) return
-    for (const name of Object.keys(SOUNDS) as SoundName[]) {
-      if (this.buffers.has(name)) continue
+  /** Aufnahmen schon mal laden, das geht auch ohne Tippen */
+  fetch(): Promise<Map<string, ArrayBuffer[]>> {
+    return (this.files ??= Promise.all(
+      Object.entries(FILES).map(async ([name, urls]) => [name, await Promise.all(urls.map(async (u) => (await fetch(u)).arrayBuffer()))] as const),
+    ).then((l) => new Map(l)))
+  }
+
+  /** Alles abspielbereit machen. Ohne Ton geht das Spiel trotzdem. */
+  async prepare(): Promise<void> {
+    const ctx = this.ctx
+    if (!ctx || this.buffers.has('pistol')) return
+    for (const name of Object.keys(SOUNDS) as (keyof typeof SOUNDS)[]) {
       const data = SOUNDS[name]()
-      const b = this.ctx.createBuffer(1, data.length, RATE)
+      const b = ctx.createBuffer(1, data.length, RATE)
       b.copyToChannel(data, 0)
-      this.buffers.set(name, b)
+      this.buffers.set(name, [b])
+    }
+    try {
+      const files = await this.fetch()
+      await Promise.all([...files].map(async ([name, list]) => this.buffers.set(name, (await Promise.all(list.map((d) => ctx.decodeAudioData(d.slice(0))))).map((b) => trim(ctx, b)))))
+    } catch (e) {
+      this.files = null
+      console.warn('Ton:', e)
     }
   }
 
-  play(name: SoundName, volume = 1, vary = 0.04): void {
-    const b = this.buffers.get(name)
-    if (!this.ctx || !this.out || !b) return
+  /** delay in Sekunden, genau getaktet */
+  play(name: SoundName, volume = 1, vary = 0.04, delay = 0): AudioBufferSourceNode | null {
+    const list = this.buffers.get(name)
+    if (!this.ctx || !this.out || !list?.length) return null
+    // Nie zweimal dieselbe Aufnahme hintereinander
+    let i = Math.floor(Math.random() * list.length)
+    if (list.length > 1 && i === this.lastPick.get(name)) i = (i + 1) % list.length
+    this.lastPick.set(name, i)
     const src = this.ctx.createBufferSource()
-    src.buffer = b
+    src.buffer = list[i]
     src.playbackRate.value = 1 + (Math.random() * 2 - 1) * vary
     const g = this.ctx.createGain()
     g.gain.value = volume
     src.connect(g).connect(this.out)
-    src.start()
+    src.start(delay ? this.ctx.currentTime + delay : 0)
+    return src
   }
 
   shot(id: WeaponId): void {
     if (id === 'fireball') return
-    this.play(id, id === 'rifle' ? 0.75 : 0.95)
+    this.play(id, id === 'rifle' ? 0.72 : id === 'pistol' ? 0.82 : 1, 0.025)
     if (id === 'shotgun') {
-      this.later(300, 'rackBack')
-      this.later(440, 'rackFwd')
+      this.later(CYCLE.shotgun.back[0], 'pumpBack', 0.55)
+      this.later(CYCLE.shotgun.fwd[0], 'pumpFwd', 0.6)
+      this.later(0.95, 'hull', 0.14)
     } else if (id === 'sniper') {
-      this.later(520, 'rackBack')
-      this.later(850, 'rackFwd')
-    } else this.later(380 + Math.random() * 120, 'casing', 0.12)
+      this.later(CYCLE.sniper.up[0], 'boltUp', 0.55)
+      this.later(CYCLE.sniper.fwd[0], 'boltDown', 0.6)
+      this.later(1.25, 'casing', 0.12)
+    } else this.later(0.42 + Math.random() * 0.12, 'casing', 0.09)
   }
 
   /** Passt zu den Bewegungen in render/viewmodel.ts */
   reload(id: WeaponId, ms: number): void {
     this.stopPending()
-    if (id === 'shotgun') {
-      for (let i = 0; i < 6; i++) this.later(ms * (0.16 + i * 0.105), 'shell', 0.6)
-      this.later(ms * 0.86, 'rackBack')
-      this.later(ms * 0.94, 'rackFwd')
-      return
+    const at = (part: number) => (part * ms) / 1000
+    if (id === 'shotgun') for (let i = 0; i < 6; i++) this.later(at(RELOAD.shells(i)), 'shell', 0.5)
+    else {
+      this.later(at(RELOAD.out) - 0.02, 'magOut', 0.55)
+      // Der Schlag kommt in der Aufnahme nach 0,11 s
+      this.later(at(RELOAD.in + 0.03) - 0.11, 'magIn', 0.75)
     }
-    this.later(ms * 0.16, 'magOut', 0.7)
-    this.later(ms * 0.62, 'magIn', 0.9)
-    this.later(ms * (id === 'sniper' ? 0.82 : 0.77), 'rackBack', 0.7)
-    this.later(ms * (id === 'sniper' ? 0.93 : 0.85), 'rackFwd', 0.9)
+    const [back, fwd] = id === 'shotgun' ? (['pumpBack', 'pumpFwd'] as const) : id === 'sniper' ? (['boltUp', 'boltDown'] as const) : (['rackBack', 'rackFwd'] as const)
+    this.later(at(RELOAD.rack) - 0.03, back, 0.55)
+    this.later(at(RELOAD.rackEnd) - 0.08, fwd, 0.65)
   }
 
   stopPending(): void {
-    this.pending.forEach(clearTimeout)
+    for (const s of this.pending) {
+      try {
+        s.stop()
+      } catch {
+        // schon vorbei
+      }
+    }
     this.pending = []
   }
 
@@ -227,7 +193,7 @@ export class Sound {
   fireLevel(level: number): void {
     if (!this.ctx || !this.out) return
     if (level > 0 && !this.fire) {
-      const b = this.buffers.get('fireLoop')
+      const b = this.buffers.get('fireLoop')?.[0]
       if (!b) return
       const src = this.ctx.createBufferSource()
       src.buffer = b
@@ -247,9 +213,25 @@ export class Sound {
     }
   }
 
-  private later(ms: number, name: SoundName, volume = 0.7): void {
-    this.pending.push(window.setTimeout(() => this.play(name, volume), ms))
+  /** Läuft über die Uhr des Tons, damit es auch bei Rucklern passt */
+  private later(seconds: number, name: SoundName, volume: number): void {
+    const src = this.play(name, volume, 0.04, Math.max(0.001, seconds))
+    if (!src) return
+    this.pending.push(src)
+    src.onended = () => (this.pending = this.pending.filter((s) => s !== src))
   }
+}
+
+/** MP3 hat vorne etwas Stille. Weg damit, sonst kommt der Knall zu spät. */
+function trim(ctx: AudioContext, b: AudioBuffer): AudioBuffer {
+  const chans = Array.from({ length: b.numberOfChannels }, (_, i) => b.getChannelData(i))
+  let from = 0
+  while (from < b.length && chans.every((c) => Math.abs(c[from]) < 0.012)) from++
+  from = Math.max(0, from - 24)
+  if (!from || from >= b.length) return b
+  const out = ctx.createBuffer(b.numberOfChannels, b.length - from, b.sampleRate)
+  chans.forEach((c, i) => out.copyToChannel(c.subarray(from), i))
+  return out
 }
 
 /** Nur Android, das iPhone kann das im Browser nicht */

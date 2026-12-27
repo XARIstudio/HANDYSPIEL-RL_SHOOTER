@@ -5,6 +5,8 @@ import { MediaPipeDetector } from './detect/mediapipe'
 import { MockDetector, still } from './detect/mock'
 import type { Detector } from './detect/types'
 import { Game } from './game'
+import { install, installed, setupApp } from './install'
+import { Motion } from './motion'
 import { PeerTransport } from './net/peer'
 import { Session, type SessionEvent } from './net/session'
 import { newCode } from './net/transport'
@@ -31,6 +33,7 @@ app.append(video, canvas, screen, rotate)
 
 const sound = new Sound()
 const camera = new Camera(video)
+const motion = new Motion()
 let stage: Stage | null = null
 let detector: Detector | null = null
 let game: Game | null = null
@@ -60,12 +63,29 @@ function start(): void {
     button('', invited ? 'Anderen Code eingeben' : 'Beitreten', () => show('dim', joinView((code) => begin({ kind: 'join', code }), start))),
     button('', 'Solo testen', () => begin({ kind: 'solo' })),
   )
+  if (!installed()) {
+    right.append(
+      button('', 'Als App installieren', async () => {
+        if (!(await install())) show('dim', installHelp())
+      }),
+    )
+  }
   const dbg = el('label', 'check', '<input type="checkbox"> Testanzeige mit Messung')
   const box = dbg.querySelector('input')!
   box.checked = debugWanted
   box.addEventListener('change', () => (debugWanted = box.checked))
   right.append(dbg)
   show('start', left, right)
+}
+
+function installHelp(): HTMLElement {
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+  const steps = ios
+    ? '<li>Unten oder oben im Browser auf „Teilen“ tippen (Kästchen mit Pfeil).</li><li>„Zum Home-Bildschirm“ wählen.</li><li>Das Spiel über das neue Symbol starten.</li>'
+    : '<li>Oben rechts auf die drei Punkte tippen.</li><li>„App installieren“ oder „Zum Startbildschirm hinzufügen“ wählen.</li><li>Das Spiel über das neue Symbol starten.</li>'
+  const card = el('div', 'card', `<h2>Als App installieren</h2><ol>${steps}</ol><p>Dann läuft es im Vollbild, ohne Leisten vom Browser.</p>`)
+  card.append(button('primary', 'Zurück', start))
+  return card
 }
 
 function begin(m: Mode): void {
@@ -106,6 +126,8 @@ function begin(m: Mode): void {
 async function launch(): Promise<void> {
   // Ton und Vollbild gehen nur direkt nach dem Tippen
   sound.unlock()
+  // Das iPhone zeigt nur eine Frage auf einmal: erst Bewegungssensor, dann Kamera
+  const asked = Promise.race([motion.start(), new Promise((ok) => setTimeout(ok, 8000))])
   void goFullscreen()
 
   const bar = el('span')
@@ -117,24 +139,32 @@ async function launch(): Promise<void> {
   show('dim', card)
 
   try {
+    await asked
     await camera.start()
-    stage ??= new Stage(canvas)
+    // Waffen (etwa 8 MB) und Erkennung laden gleichzeitig
+    const part = { stage: stage ? 1 : 0, ki: detector ? 1 : 0 }
+    const report = () => (bar.style.width = `${Math.round((part.stage * 0.35 + part.ki * 0.65) * 100)}%`)
+    void sound.fetch().catch(() => {})
+    const stageReady = stage ?? Stage.create(canvas, (f) => ((part.stage = f), report()))
+    if (stageReady instanceof Promise) stageReady.catch(() => {})
     if (!detector) {
       const d = params.has('mock') ? new MockDetector(params.get('mock') === 'still' ? still : undefined) : new MediaPipeDetector(params.get('ki'))
-      text.textContent = 'Personenerkennung wird geladen (beim ersten Mal etwa 17 MB) …'
+      text.textContent = 'Waffen und Personenerkennung werden geladen (beim ersten Mal etwa 25 MB) …'
       await d.init((f) => {
-        bar.style.width = `${Math.round(f * 100)}%`
+        part.ki = f
+        report()
         if (f >= 1) text.textContent = 'Personenerkennung startet …'
       })
       detector = d
     }
+    stage = await stageReady
     text.textContent = 'Gleich geht es los …'
     await nextPaint()
-    sound.prepare()
+    await sound.prepare()
     fit()
     if (!game) {
       stage.warmUp()
-      game = new Game(camera, stage, detector, sound, training, pause)
+      game = new Game(camera, stage, detector, sound, motion, training, pause)
       app.insertBefore(game.debug.canvas, screen)
       app.insertBefore(game.hud.root, screen)
       app.insertBefore(game.debug.root, screen)
@@ -277,7 +307,7 @@ function roomEvent(e: SessionEvent): void {
       } else if (e.phase === 'running') {
         // Nach dem Neuladen kommt man direkt hier an
         if (e.from !== 'countdown') play()
-        game.refill()
+        game.newRound()
         hud.say('Los!')
         sound.play('go', 0.6, 0)
       } else {
@@ -292,6 +322,7 @@ function roomEvent(e: SessionEvent): void {
       buzz(e.burn ? 25 : 70)
       break
     case 'died':
+      game.died()
       sound.play('died', 0.9, 0)
       buzz([120, 60, 200])
       break
@@ -301,7 +332,7 @@ function roomEvent(e: SessionEvent): void {
       sound.play('back', 0.6, 0)
       break
     case 'killed':
-      game.celebrate('Ausgeschaltet')
+      game.celebrate('Ausgeschaltet', room.session.rival?.kills === 0)
       break
     case 'incoming':
       hud.say('Feuerball! Weg da!', Math.max(700, e.ms))
@@ -384,4 +415,5 @@ portrait.addEventListener('change', wake)
 // iPhone: Zoomen mit zwei Fingern verhindern
 document.addEventListener('gesturestart', (e) => e.preventDefault())
 
+setupApp(() => !playing && !screen.hidden && screen.classList.contains('start') && start())
 start()

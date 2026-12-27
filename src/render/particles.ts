@@ -4,7 +4,8 @@ export const enum Tex {
   Glow = 0,
   Smoke = 1,
   Spark = 2,
-  Flash = 3,
+  /** Splitter, Stofffetzen */
+  Chip = 3,
 }
 
 export interface Spawn {
@@ -29,6 +30,8 @@ export interface Spawn {
   /** Farbe am Ende */
   colorEnd?: [number, number, number]
   alpha: number
+  /** Bleibt in der Welt stehen, wenn sich das Handy dreht */
+  world?: boolean
 }
 
 interface P extends Required<Spawn> {
@@ -43,6 +46,7 @@ export class Particles {
   private pos: Float32Array
   private shape: Float32Array
   private col: Float32Array
+  private at = new THREE.Vector3()
 
   constructor(private max: number, additive: boolean, atlas: THREE.Texture) {
     this.pos = new Float32Array(max * 3)
@@ -92,10 +96,10 @@ export class Particles {
 
   add(s: Spawn): void {
     if (this.list.length >= this.max) this.list.shift()
-    this.list.push({ vx: 0, vy: 0, vz: 0, lift: 0, drag: 0, delay: 0, grow: 0, rot: Math.random() * 6.28, spin: 0, ...s, colorEnd: s.colorEnd ?? s.color, age: -(s.delay ?? 0) })
+    this.list.push({ vx: 0, vy: 0, vz: 0, lift: 0, drag: 0, delay: 0, grow: 0, rot: Math.random() * 6.28, spin: 0, world: false, ...s, colorEnd: s.colorEnd ?? s.color, age: -(s.delay ?? 0) })
   }
 
-  update(dt: number): void {
+  update(dt: number, turn: THREE.Matrix4 | null = null): void {
     let n = 0
     for (const p of this.list) {
       p.age += dt
@@ -113,11 +117,17 @@ export class Particles {
       p.x += p.vx * dt
       p.y += p.vy * dt
       p.z += p.vz * dt
+      if (turn && p.world) {
+        this.at.set(p.x, p.y, p.z).applyMatrix4(turn)
+        p.x = this.at.x
+        p.y = this.at.y
+        p.z = this.at.z
+      }
       p.rot += p.spin * dt
       const t = p.age / p.life
       this.pos.set([p.x, p.y, p.z], i * 3)
       this.shape.set([p.size * (1 + p.grow * t), p.rot, p.tex], i * 3)
-      const fade = p.tex === Tex.Smoke ? Math.min(1, t * 6) * (1 - t) : 1 - t * t
+      const fade = p.tex === Tex.Chip ? Math.min(1, (1 - t) * 4) : p.tex === Tex.Smoke ? Math.min(1, t * 6) * (1 - t) : 1 - t * t
       this.col.set([mix(p.color[0], p.colorEnd[0], t), mix(p.color[1], p.colorEnd[1], t), mix(p.color[2], p.colorEnd[2], t), p.alpha * fade], i * 4)
       i++
     }
@@ -130,7 +140,7 @@ function mix(a: number, b: number, t: number): number {
   return a + (b - a) * t
 }
 
-/** 2×2-Atlas: Glühen, Rauch, Funke, Mündungsfeuer */
+/** 2×2-Atlas: Glühen, Rauch, Funke, Splitter */
 export function createAtlas(): THREE.CanvasTexture {
   const c = document.createElement('canvas')
   c.width = c.height = 512
@@ -163,29 +173,11 @@ export function createAtlas(): THREE.CanvasTexture {
   radial(0, 0, 122, [[0, 1], [0.3, 0.8], [1, 0]])
   g.restore()
 
-  const [fx, fy] = cell(Tex.Flash)
-  g.save()
+  const [fx, fy] = cell(Tex.Chip)
+  g.fillStyle = '#fff'
   g.beginPath()
-  g.rect(fx - 128, fy - 128, 256, 256)
-  g.clip()
-  g.globalCompositeOperation = 'lighter'
-  for (let i = 0; i < 13; i++) {
-    const a = (i / 13) * 6.28 + Math.random() * 0.35
-    const l = 52 + Math.random() * 70
-    const w = 0.1 + Math.random() * 0.15
-    const grad = g.createRadialGradient(fx, fy, 0, fx, fy, l)
-    grad.addColorStop(0, 'rgba(255,255,255,0.85)')
-    grad.addColorStop(0.5, 'rgba(255,220,160,0.4)')
-    grad.addColorStop(1, 'rgba(255,150,60,0)')
-    g.fillStyle = grad
-    g.beginPath()
-    g.moveTo(fx, fy)
-    g.quadraticCurveTo(fx + Math.cos(a - w) * l * 0.6, fy + Math.sin(a - w) * l * 0.6, fx + Math.cos(a) * l, fy + Math.sin(a) * l)
-    g.quadraticCurveTo(fx + Math.cos(a + w) * l * 0.6, fy + Math.sin(a + w) * l * 0.6, fx, fy)
-    g.fill()
-  }
-  radial(fx, fy, 60, [[0, 1], [0.35, 0.75], [1, 0]])
-  g.restore()
+  for (const [x, y] of [[-88, -30], [-20, -74], [66, -48], [92, 18], [24, 40], [-6, 82], [-60, 44]]) g.lineTo(fx + x, fy + y)
+  g.fill()
 
   const t = new THREE.CanvasTexture(c)
   t.colorSpace = THREE.NoColorSpace
